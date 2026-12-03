@@ -664,6 +664,53 @@ class ProgressiveGenerationTests(unittest.TestCase):
                     if layer.layer_id >= 2:
                         self.assertIn("spiderweb", compiled.clip_g)
 
+    def test_sdxl_progressive_spatial_signature_survives_compaction(self):
+        source = document_for(CASES[1])
+        direction = source["directions"][0]["direction"]
+        direction.update(composition_strategy="diagonal sweep from upper left",
+                         focal_strategy="lower right focal mass",
+                         depth_strategy="receding layered depth",
+                         border_or_perimeter_strategy="broken outer perimeter",
+                         title_safe_region_strategy="calm upper centre",
+                         programme_safe_region_strategy="calm lower left")
+        spec = build_candidate_spec(source, "sdxl-1-0", "B")
+        for layer in build_layer_plan(spec).layers[:3]:
+            for attempt, reason in ((1, ""), (9, "TREATMENT_DRIFT: missing movement")):
+                prompt = compile_layer_prompt(spec, layer, attempt, reason)
+                active = prompt.clip_g.casefold()
+                workflow = build_workflow("sdxl-1-0", prompt.positive, prompt.negative,
+                                          123, "test/spatial-layer", compiled_prompt=prompt)
+                self.assertEqual(workflow["16"]["inputs"]["text_g"], prompt.clip_g)
+                self.assertLessEqual(len(active.split()), 60)
+                for cue in ("diagonal", "lower right", "receding", "broken outer",
+                            "upper centre", "lower left"):
+                    self.assertIn(cue, active)
+
+    def test_sdxl_verbose_direction_fallback_keeps_late_spatial_cues_and_character_safety(self):
+        source = document_for(CASES[0])
+        source["brief"].update(background_inspiration="Abstract distributed geometric forms",
+                               grill_me_context={"reference_detected": True,
+                                                 "reference_name": "Night Guardian",
+                                                 "generation_constraints": ["No characters"]})
+        direction = source["directions"][0]["direction"]
+        direction.update(composition_strategy="asymmetric diagonal movement through layered forms",
+                         focal_strategy="main visual structure concentrated toward lower right",
+                         depth_strategy="clear foreground to middle ground to far receding background",
+                         border_or_perimeter_strategy="irregular broken frame along outer edges",
+                         title_safe_region_strategy="integrated low detail breathing room across upper centre",
+                         programme_safe_region_strategy="integrated low detail breathing room across lower left")
+        spec = build_candidate_spec(source, "sdxl-1-0", "B")
+        layer = build_layer_plan(spec).layers[1]
+        prompt = compile_layer_prompt(spec, layer, 9, "HUMAN")
+        active = prompt.clip_g.casefold()
+        self.assertLessEqual(len(active.split()), 60)
+        for cue in ("asymmetric diagonal", "lower right", "foreground receding",
+                    "irregular broken", "upper centre", "lower left"):
+            self.assertIn(cue, active)
+        self.assertIn("no people", active)
+        self.assertIn("Correction:", prompt.clip_g)
+        self.assertIn("human figures", prompt.negative)
+
     def test_reference_motif_remains_distinct_from_literal_source(self):
         source = document_for(CASES[0])
         source["brief"].update(

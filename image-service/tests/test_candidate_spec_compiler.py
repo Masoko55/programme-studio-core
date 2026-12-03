@@ -85,6 +85,40 @@ def document_for(case, direction_id="B"):
 
 
 class CandidateSpecCompilerTests(unittest.TestCase):
+    def test_sdxl_normal_spatial_signature_reaches_workflow_and_differs_by_direction(self):
+        source = document_for(CASES[1])
+        directions = []
+        for direction_id, focal, perimeter in (
+                ("A", "left focal cluster", "broken upper edge"),
+                ("B", "right focal cluster", "soft lower edge"),
+                ("C", "central focal cluster", "open side edges")):
+            item = dict(source["directions"][0]["direction"])
+            item.update(direction_id=direction_id, focal_strategy=focal,
+                        border_or_perimeter_strategy=perimeter,
+                        title_safe_region_strategy="quiet upper centre",
+                        programme_safe_region_strategy="quiet lower left")
+            directions.append({"direction": item})
+        source["directions"] = directions
+        active = []
+        for direction_id, focal, perimeter in (
+                ("A", "left cluster", "broken upper"),
+                ("B", "right cluster", "lower edge"),
+                ("C", "central cluster", "open edges")):
+            spec = build_candidate_spec(source, "sdxl-1-0", direction_id)
+            for attempt, reason in ((1, ""), (9, "TREATMENT_DRIFT: missing viewpoint")):
+                compiled = compile_candidate_prompt(spec, attempt, reason, concise=True)
+                workflow = build_workflow("sdxl-1-0", compiled.positive, compiled.negative,
+                                          123, "test/spatial", compiled_prompt=compiled)
+                conditioning = " ".join((workflow["16"]["inputs"]["text_l"],
+                                         workflow["16"]["inputs"]["text_g"]))
+                for cue in ("asymmetric layered", focal, "foreground background", perimeter,
+                            "quiet upper", "quiet lower"):
+                    self.assertIn(cue, conditioning.casefold().replace("-", " "))
+                self.assertLessEqual(len(compiled.clip_l.split()), 75)
+                if attempt == 1:
+                    active.append(conditioning)
+        self.assertEqual(len(set(active)), 3)
+
     def test_explicit_source_depiction_is_separate_from_inspiration(self):
         document = document_for(CASES[0])
         document["brief"].update(

@@ -1,11 +1,15 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import re
+import secrets
+from pathlib import Path
 
 import httpx
+from PIL import Image
 
 from app.config.settings import settings
 
@@ -22,6 +26,8 @@ from app.engines.registry import (
 from app.services.comfyui_client import (
     ComfyUIClient,
     ComfyUIError,
+    _workflow_dimensions,
+    write_json,
 )
 
 from app.services.execution_plan import (
@@ -43,8 +49,9 @@ from app.services.prompt_repository import (
     load_prompts_document,
 )
 from app.services.candidate_spec import build_candidate_spec
-from app.services.prompt_compiler import compile_candidate_prompt, failure_category, retry_stage
+from app.services.prompt_compiler import compile_candidate_prompt, compile_layer_prompt, failure_category, retry_stage
 from app.services.sampling_profiles import select_sampling_profile, summarize_failures
+from app.services.layer_plan import build_layer_plan
 
 
 logger = logging.getLogger(
@@ -2390,6 +2397,211 @@ async def _attempt_output_wave(
     )
 
 
+def _progressive_paths(reference_number: str, engine_id: str, direction_id: str):
+    directory = settings.programme_data_path / reference_number / "backgrounds" / engine_id
+    stem = f"image-{direction_id.lower()}"
+    return directory, directory / f"{stem}.progressive.json"
+
+
+def _layer_record_path(directory: Path, direction_id: str, layer_id: int) -> Path:
+    suffix = f".layer-{layer_id}" if layer_id < 4 else ""
+    return directory / f"image-{direction_id.lower()}{suffix}.json"
+
+
+def _verified_layer_source(directory: Path, direction_id: str, layer_id: int,
+                           expected_sha256: str, spec_sha256: str, engine_id: str) -> Path:
+    path = _layer_record_path(directory, direction_id, layer_id).with_suffix(".png")
+    record_path = _layer_record_path(directory, direction_id, layer_id)
+    if not record_path.is_file() or not path.is_file():
+        raise ComfyUIError("Accepted progressive source is missing")
+    record = json.loads(record_path.read_text(encoding="utf-8"))
+    if (record.get("status") != "complete" or record.get("layer_id") != layer_id
+            or record.get("candidate_spec_sha256") != spec_sha256
+            or record.get("engine_id") != engine_id or record.get("direction_id") != direction_id
+            or record.get("sha256") != expected_sha256):
+        raise ComfyUIError("Accepted progressive source identity changed")
+    data = path.read_bytes()
+    if hashlib.sha256(data).hexdigest() != expected_sha256:
+        raise ComfyUIError("Accepted progressive source SHA-256 mismatch")
+    try:
+        with Image.open(path) as image:
+            image.verify()
+        with Image.open(path) as image:
+            if image.size != _workflow_dimensions(engine_id):
+                raise ComfyUIError("Accepted progressive source dimensions changed")
+    except OSError as error:
+        raise ComfyUIError("Accepted progressive source PNG is corrupt") from error
+    return path
+
+
+async def _attempt_progressive_output(*, state, document: dict, output,
+                                      reference_number: str) -> tuple[bool, int]:
+    """Advance one direction through four accepted layers under one budget."""
+    spec = build_candidate_spec(document, output.engine_id, output.direction_id)
+    plan = build_layer_plan(spec)
+    plan_record = [{"layer_id": item.layer_id, "name": item.name,
+                    "active_dimensions": list(item.active_dimensions), "denoise": item.denoise}
+                   for item in plan.layers]
+    directory, state_path = _progressive_paths(reference_number, output.engine_id, output.direction_id)
+    directory.mkdir(parents=True, exist_ok=True)
+    if state_path.is_file():
+        chain = json.loads(state_path.read_text(encoding="utf-8"))
+        if (chain.get("candidate_spec_sha256") != spec.spec_sha256
+                or chain.get("engine_id") != output.engine_id
+                or chain.get("direction_id") != output.direction_id
+                or chain.get("layer_plan") != plan_record):
+            raise ComfyUIError("Progressive candidate identity changed")
+    else:
+        chain = {
+            "reference_number": reference_number, "engine_id": output.engine_id,
+            "direction_id": output.direction_id, "candidate_spec_sha256": spec.spec_sha256,
+            "last_accepted_layer_id": 0, "last_accepted_image_path": None,
+            "last_accepted_image_sha256": None, "chain_seed": secrets.randbits(63),
+            "generation_execution_count": 0, "executions": [], "layer_plan": plan_record,
+        }
+        write_json(state_path, chain)
+    count = chain.get("generation_execution_count")
+    accepted = chain.get("last_accepted_layer_id")
+    if (type(count) is not int or not 0 <= count <= 9
+            or type(accepted) is not int or not 0 <= accepted <= 4
+            or accepted > count
+            or type(chain.get("chain_seed")) is not int
+            or not 0 <= chain["chain_seed"] < 2**63
+            or not isinstance(chain.get("executions"), list)
+            or len(chain["executions"]) != count
+            or any(not isinstance(item, dict) or item.get("number") != number
+                   for number, item in enumerate(chain["executions"], start=1))):
+        raise ComfyUIError("Progressive candidate state is malformed")
+    if accepted:
+        source = _verified_layer_source(directory, output.direction_id, accepted,
+                                        chain["last_accepted_image_sha256"], spec.spec_sha256,
+                                        output.engine_id)
+        if str(source) != chain.get("last_accepted_image_path"):
+            raise ComfyUIError("Progressive source path changed")
+        accepted_record = json.loads(_layer_record_path(
+            directory, output.direction_id, accepted).read_text(encoding="utf-8"))
+        if accepted_record.get("seed") != chain["chain_seed"]:
+            raise ComfyUIError("Progressive chain seed changed")
+    if accepted == 4:
+        final = json.loads(_layer_record_path(directory, output.direction_id, 4).read_text(encoding="utf-8"))
+        update_output(state, output.engine_id, output.direction_id, "complete",
+                      final["output_path"], final["sha256"])
+        return True, 0
+
+    generated = False
+    async with ComfyUIClient() as client:
+        for layer in plan.layers[accepted:]:
+            source_path = None
+            source_sha = None
+            if layer.layer_id > 1:
+                source_sha = chain["last_accepted_image_sha256"]
+                source_path = _verified_layer_source(directory, output.direction_id,
+                                                     layer.layer_id - 1, source_sha,
+                                                     spec.spec_sha256, output.engine_id)
+            record_path = _layer_record_path(directory, output.direction_id, layer.layer_id)
+            while True:
+                prior = json.loads(record_path.read_text(encoding="utf-8")) if record_path.is_file() else {}
+                if prior.get("status") == "complete":
+                    if (not chain["executions"] or
+                            chain["executions"][-1].get("number") != prior.get("generation_execution_number") or
+                            chain["executions"][-1].get("layer_id") != layer.layer_id):
+                        raise ComfyUIError("Completed layer execution metadata changed")
+                    chain["executions"][-1]["status"] = "accepted"
+                    result = prior
+                    break
+                in_flight = prior.get("status") in {"prepared", "submitted"}
+                pending_reservation = (not prior and bool(chain["executions"])
+                                       and chain["executions"][-1].get("status") == "reserved"
+                                       and chain["executions"][-1].get("layer_id") == layer.layer_id)
+                if not in_flight and not pending_reservation and chain["generation_execution_count"] >= 9:
+                    update_output(state, output.engine_id, output.direction_id, "failed",
+                                  error="Progressive generation execution budget exhausted")
+                    return False, 0
+                reason = prior.get("rejection_reason") or prior.get("error") or ""
+                if in_flight:
+                    execution_number = prior["generation_execution_number"]
+                    seed = prior["seed"]
+                    if (not chain["executions"] or
+                            chain["executions"][-1].get("number") != execution_number or
+                            chain["executions"][-1].get("seed") != seed or
+                            chain["executions"][-1].get("layer_id") != layer.layer_id):
+                        raise ComfyUIError("In-flight layer execution metadata changed")
+                else:
+                    reservation = (chain["executions"][-1] if chain["executions"] else {})
+                    if (not prior and reservation.get("status") == "reserved"
+                            and reservation.get("layer_id") == layer.layer_id):
+                        execution_number = reservation["number"]
+                        seed = reservation["seed"]
+                    else:
+                        execution_number = chain["generation_execution_count"] + 1
+                        seed = (chain["chain_seed"] if not prior
+                                else secrets.randbits(63))
+                        if prior:
+                            used_seeds = {item.get("seed") for item in chain["executions"]}
+                            while seed in used_seeds:
+                                seed = (seed + 1) % (2**63)
+                        chain["generation_execution_count"] = execution_number
+                        chain["executions"].append({"number": execution_number,
+                                                    "layer_id": layer.layer_id, "seed": seed,
+                                                    "status": "reserved"})
+                        write_json(state_path, chain)
+                history = summarize_failures(prior or None)
+                attempt = int(prior.get("attempt_count", 0)) + (0 if in_flight else 1)
+                compiled = compile_layer_prompt(spec, layer, attempt, reason,
+                                                failure_history=history)
+                profile = select_sampling_profile(output.engine_id, attempt, history)
+                try:
+                    result = await client.generate_image(
+                        reference_number, output.engine_id, output.direction_id,
+                        compiled.positive, compiled.negative, compiled_prompt=compiled,
+                        spec_sha256=spec.spec_sha256, direction_role=spec.direction_role,
+                        retry_stage=compiled.retry_stage,
+                        failure_category=compiled.failure_category,
+                        sampling_profile=profile, seed_override=seed, layer=layer,
+                        source_image_path=source_path, source_image_sha256=source_sha,
+                        generation_execution_number=execution_number,
+                        chain_seed_before=chain["chain_seed"],
+                    )
+                except ComfyUIError as error:
+                    failed = json.loads(record_path.read_text(encoding="utf-8")) if record_path.is_file() else {}
+                    if not failed and not in_flight:
+                        chain["executions"].pop()
+                        chain["generation_execution_count"] -= 1
+                        write_json(state_path, chain)
+                        raise
+                    if failed.get("chain_seed_after") != chain["chain_seed"]:
+                        failed["chain_seed_after"] = chain["chain_seed"]
+                        write_json(record_path, failed)
+                    chain["executions"][-1]["status"] = failed.get("status", "failed")
+                    chain["executions"][-1]["failure_category"] = failed.get("failure_category")
+                    write_json(state_path, chain)
+                    if failed.get("status") not in {"rejected", "runtime_failed", "failed"}:
+                        raise
+                    if chain["generation_execution_count"] >= 9:
+                        update_output(state, output.engine_id, output.direction_id, "failed",
+                                      error=failed.get("rejection_reason") or str(error))
+                        return False, 0
+                    continue
+                generated = generated or not result.get("reused")
+                chain["executions"][-1]["status"] = "accepted"
+                break
+            path = _verified_layer_source(directory, output.direction_id, layer.layer_id,
+                                          result["sha256"], spec.spec_sha256, output.engine_id)
+            chain.update(last_accepted_layer_id=layer.layer_id,
+                         last_accepted_image_path=str(path),
+                         last_accepted_image_sha256=result["sha256"],
+                         chain_seed=result["seed"])
+            write_json(state_path, chain)
+
+    final = json.loads(_layer_record_path(directory, output.direction_id, 4).read_text(encoding="utf-8"))
+    output.seed = final["seed"]
+    output.prompt_id = final["prompt_id"]
+    output.workflow_sha256 = final["workflow_sha256"]
+    update_output(state, output.engine_id, output.direction_id, "complete",
+                  final["output_path"], final["sha256"])
+    return True, int(generated)
+
+
 # ============================================================
 # Job execution
 # ============================================================
@@ -2659,11 +2871,9 @@ async def execute_image_job(
                             preparing_engine = False
                             state.current_stage = f"{output.engine_id}:{output.direction_id}"
                             persist_image_job_state(state)
-                            _, newly_generated = await _attempt_output_wave(
+                            _, newly_generated = await _attempt_progressive_output(
                                 state=state, document=document, output=output,
                                 reference_number=reference_number,
-                                primary_colour=primary_colour,
-                                secondary_colour=secondary_colour,
                             )
                         except Exception as error:
                             logger.exception("Candidate slot failed: %s/%s", output.direction_id, output.engine_id)

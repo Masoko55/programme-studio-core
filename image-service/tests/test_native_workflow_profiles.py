@@ -218,7 +218,7 @@ class NativeWorkflowProfileTests(unittest.TestCase):
              patch.object(execution, "ComfyUIClient", Client), \
              patch.object(execution, "load_prompts_document", return_value=source), \
              patch.object(execution, "build_execution_plan", return_value=plan), \
-             patch.object(execution, "_attempt_output_wave", side_effect=wave) as attempted:
+             patch.object(execution, "_attempt_progressive_output", side_effect=wave) as attempted:
             persist_image_job_state(state)
             with patch.object(execution, "_prepare_engine", side_effect=ComfyUIError("temporary release timeout")):
                 first = asyncio.run(execute_image_job(reference))

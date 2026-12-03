@@ -61,6 +61,10 @@ class Settings(
         le=8,
     )
 
+    layer_2_denoise: float = Field(default=0.55, gt=0, lt=1)
+    layer_3_denoise: float = Field(default=0.40, gt=0, lt=1)
+    layer_4_denoise: float = Field(default=0.25, gt=0, lt=1)
+
     max_candidate_retry_delay_seconds: int = Field(
         default=8,
         ge=1,

@@ -6,6 +6,8 @@ import json
 import logging
 import re
 import secrets
+from contextlib import contextmanager
+from tempfile import TemporaryDirectory
 from pathlib import Path
 
 import httpx
@@ -2416,35 +2418,108 @@ def _layer_record_path(directory: Path, direction_id: str, layer_id: int) -> Pat
     return directory / f"image-{direction_id.lower()}{suffix}.json"
 
 
-def _verified_layer_source(directory: Path, direction_id: str, layer_id: int,
-                           expected_sha256: str, spec_sha256: str, engine_id: str) -> Path:
-    path = _layer_record_path(directory, direction_id, layer_id).with_suffix(".png")
-    record_path = _layer_record_path(directory, direction_id, layer_id)
-    if not record_path.is_file() or not path.is_file():
-        raise CandidateInvariantError("Accepted progressive source is missing")
-    record = json.loads(record_path.read_text(encoding="utf-8"))
-    if (record.get("status") != "complete" or record.get("layer_id") != layer_id
-            or record.get("candidate_spec_sha256") != spec_sha256
-            or record.get("engine_id") != engine_id or record.get("direction_id") != direction_id
-            or record.get("sha256") != expected_sha256):
-        raise CandidateInvariantError("Accepted progressive source identity changed")
+def _verified_working_image(path: Path, expected_sha256: str, engine_id: str) -> Path:
+    """Verify the live canvas without making its path durable."""
     data = path.read_bytes()
     if hashlib.sha256(data).hexdigest() != expected_sha256:
-        raise CandidateInvariantError("Accepted progressive source SHA-256 mismatch")
+        raise CandidateInvariantError("Working canvas SHA-256 mismatch")
+    if not data.startswith(b"\x89PNG\r\n\x1a\n"):
+        raise CandidateInvariantError("Working canvas is not PNG")
     try:
         with Image.open(path) as image:
             image.verify()
         with Image.open(path) as image:
             if image.size != _workflow_dimensions(engine_id):
-                raise CandidateInvariantError("Accepted progressive source dimensions changed")
+                raise CandidateInvariantError("Working canvas dimensions changed")
     except OSError as error:
-        raise CandidateInvariantError("Accepted progressive source PNG is corrupt") from error
+        raise CandidateInvariantError("Working canvas PNG is corrupt") from error
     return path
+
+
+def _discard_legacy_intermediate_pixels(directory: Path, direction_id: str) -> None:
+    """Old durable layer pixels are not a source for a new canvas session."""
+    for layer_id in (1, 2, 3):
+        for path in directory.glob(f"image-{direction_id.lower()}.layer-{layer_id}*.png"):
+            path.unlink(missing_ok=True)
+        record_path = _layer_record_path(directory, direction_id, layer_id)
+        if record_path.is_file():
+            record = json.loads(record_path.read_text(encoding="utf-8"))
+            if any(record.get(key) for key in (
+                    "output_path", "rejected_image_path", "raw_image_path", "source_image_path")):
+                record.update(output_path=None, rejected_image_path=None,
+                              raw_image_path=None, source_image_path=None)
+                write_json(record_path, record)
+
+
+@contextmanager
+def _working_canvas(chain: dict, state_path: Path, final_path: Path):
+    """Own live pixels and remove active-canvas claims when they are released."""
+    with TemporaryDirectory(prefix="programme-canvas-") as scratch_name:
+        try:
+            yield Path(scratch_name)
+        finally:
+            if not final_path.is_file():
+                chain.update(last_accepted_layer_id=0, last_accepted_image_sha256=None,
+                             last_accepted_image_path=None)
+                write_json(state_path, chain)
+
+
+async def _reconcile_previous_session(client: ComfyUIClient, chain: dict,
+                                      directory: Path, direction_id: str,
+                                      state_path: Path) -> None:
+    """Resolve possible submission before allocating a fresh four-layer canvas."""
+    if not chain["executions"]:
+        return
+    last = chain["executions"][-1]
+    layer_id = last.get("layer_id")
+    if type(layer_id) is not int or not 1 <= layer_id <= 4:
+        raise CandidateInvariantError("Progressive execution layer is malformed")
+    record_path = _layer_record_path(directory, direction_id, layer_id)
+    record = json.loads(record_path.read_text(encoding="utf-8")) if record_path.is_file() else {}
+    current = record.get("generation_execution_number") == last["number"]
+    if last.get("status") == "reserved" and not current:
+        chain["executions"].pop()
+        chain["generation_execution_count"] -= 1
+        write_json(state_path, chain)
+        return
+    if last.get("status") == "in_flight" and not current:
+        raise ProgressiveInterruption("Unresolved diffusion submission requires reconciliation")
+    needs_reconciliation = record.get("status") in {"prepared", "submitted"} or (
+        record.get("status") == "runtime_failed"
+        and record.get("prompt_id")
+        and (record.get("remote_status") or {}).get("status_str") != "error"
+    )
+    if not current or not needs_reconciliation:
+        return
+    prompt_id = record.get("prompt_id")
+    try:
+        if not prompt_id:
+            request_id = record.get("request_id")
+            if not request_id:
+                raise CandidateInvariantError("In-flight submission request ID is missing")
+            prompt_id = await client.recover_submission(request_id)
+            if not prompt_id:
+                raise ProgressiveInterruption("Submission outcome remains unknown")
+            record["prompt_id"] = prompt_id
+            record["status"] = "submitted"
+            write_json(record_path, record)
+        await client._wait_for_generation(prompt_id, record, record_path)
+    except ComfyUIError as error:
+        if isinstance(error, (ProgressiveInterruption, CandidateInvariantError)):
+            raise
+        if (record.get("remote_status") or {}).get("status_str") != "error":
+            raise ProgressiveInterruption(str(error)) from error
+    record["status"] = "session_ended"
+    record["output_path"] = None
+    write_json(record_path, record)
+    last["status"] = "reconciled"
+    last["prompt_id"] = prompt_id
+    write_json(state_path, chain)
 
 
 async def _attempt_progressive_output(*, state, document: dict, output,
                                       reference_number: str) -> tuple[bool, int]:
-    """Advance one direction through four accepted layers under one budget."""
+    """Paint four fixed layers in one disposable canvas session."""
     spec = build_candidate_spec(document, output.engine_id, output.direction_id)
     plan = build_layer_plan(spec)
     plan_record = [{"layer_id": item.layer_id, "name": item.name,
@@ -2463,196 +2538,189 @@ async def _attempt_progressive_output(*, state, document: dict, output,
         chain = {
             "reference_number": reference_number, "engine_id": output.engine_id,
             "direction_id": output.direction_id, "candidate_spec_sha256": spec.spec_sha256,
-            "last_accepted_layer_id": 0, "last_accepted_image_path": None,
-            "last_accepted_image_sha256": None, "chain_seed": secrets.randbits(63),
-            "generation_execution_count": 0, "executions": [], "layer_plan": plan_record,
+            "last_accepted_layer_id": 0, "last_accepted_image_sha256": None,
+            "chain_seed": secrets.randbits(63), "generation_execution_count": 0,
+            "executions": [], "layer_plan": plan_record,
         }
         write_json(state_path, chain)
     count = chain.get("generation_execution_count")
     accepted = chain.get("last_accepted_layer_id")
     if (type(count) is not int or not 0 <= count <= 9
             or type(accepted) is not int or not 0 <= accepted <= 4
-            or accepted > count
-            or type(chain.get("chain_seed")) is not int
+            or accepted > count or type(chain.get("chain_seed")) is not int
             or not 0 <= chain["chain_seed"] < 2**63
             or not isinstance(chain.get("executions"), list)
             or len(chain["executions"]) != count
             or any(not isinstance(item, dict) or item.get("number") != number
                    for number, item in enumerate(chain["executions"], start=1))):
         raise CandidateInvariantError("Progressive candidate state is malformed")
-    if accepted:
-        source = _verified_layer_source(directory, output.direction_id, accepted,
-                                        chain["last_accepted_image_sha256"], spec.spec_sha256,
-                                        output.engine_id)
-        if str(source) != chain.get("last_accepted_image_path"):
-            raise CandidateInvariantError("Progressive source path changed")
-        accepted_record = json.loads(_layer_record_path(
-            directory, output.direction_id, accepted).read_text(encoding="utf-8"))
-        if accepted_record.get("seed") != chain["chain_seed"]:
-            raise CandidateInvariantError("Progressive chain seed changed")
-        logger.info(
-            "event=progressive_resume reference=%s engine=%s direction=%s "
-            "accepted_layer=%s execution_count=%s",
-            reference_number, output.engine_id, output.direction_id, accepted, count,
-        )
-    if accepted == 4:
-        final = json.loads(_layer_record_path(directory, output.direction_id, 4).read_text(encoding="utf-8"))
-        update_output(state, output.engine_id, output.direction_id, "complete",
-                      final["output_path"], final["sha256"])
-        return True, 0
+    final_path = directory / f"image-{output.direction_id.lower()}.png"
+    final_record_path = _layer_record_path(directory, output.direction_id, 4)
+    final_record = json.loads(final_record_path.read_text(encoding="utf-8")) if final_record_path.is_file() else {}
+    if final_record.get("status") == "complete":
+        if final_path.is_file():
+            if hashlib.sha256(final_path.read_bytes()).hexdigest() != final_record.get("sha256"):
+                raise CandidateInvariantError("Final progressive image SHA-256 mismatch")
+            update_output(state, output.engine_id, output.direction_id, "complete",
+                          str(final_path), final_record["sha256"])
+            return True, 0
+        final_record.update(status="session_ended", output_path=None)
+        write_json(final_record_path, final_record)
 
     generated = False
     async with ComfyUIClient() as client:
-        for layer in plan.layers[accepted:]:
-            source_path = None
-            source_sha = None
-            if layer.layer_id > 1:
-                source_sha = chain["last_accepted_image_sha256"]
-                source_path = _verified_layer_source(directory, output.direction_id,
-                                                     layer.layer_id - 1, source_sha,
-                                                     spec.spec_sha256, output.engine_id)
-            record_path = _layer_record_path(directory, output.direction_id, layer.layer_id)
-            while True:
-                prior_bytes = record_path.read_bytes() if record_path.is_file() else None
-                prior = json.loads(prior_bytes) if prior_bytes is not None else {}
-                if prior.get("status") == "complete":
-                    if (not chain["executions"] or
-                            chain["executions"][-1].get("number") != prior.get("generation_execution_number") or
-                            chain["executions"][-1].get("layer_id") != layer.layer_id):
-                        raise CandidateInvariantError("Completed layer execution metadata changed")
-                    chain["executions"][-1]["status"] = "accepted"
-                    result = prior
-                    break
-                in_flight = prior.get("status") in {"prepared", "submitted"}
-                unresolved = (bool(chain["executions"])
-                              and chain["executions"][-1].get("status") == "in_flight"
-                              and chain["executions"][-1].get("layer_id") == layer.layer_id
-                              and prior.get("generation_execution_number") != chain["executions"][-1].get("number"))
-                if unresolved:
-                    raise ProgressiveInterruption("Unresolved diffusion submission requires reconciliation")
-                pending_reservation = (bool(chain["executions"])
-                                       and chain["executions"][-1].get("status") == "reserved"
-                                       and chain["executions"][-1].get("layer_id") == layer.layer_id
-                                       and prior.get("generation_execution_number")
-                                       != chain["executions"][-1].get("number"))
-                if not in_flight and not pending_reservation and chain["generation_execution_count"] >= 9:
-                    update_output(state, output.engine_id, output.direction_id, "failed",
-                                  error="Progressive generation execution budget exhausted")
-                    return False, 0
-                reason = prior.get("rejection_reason") or prior.get("error") or ""
-                if in_flight:
-                    execution_number = prior["generation_execution_number"]
-                    seed = prior["seed"]
-                    if (not chain["executions"] or
-                            chain["executions"][-1].get("number") != execution_number or
-                            chain["executions"][-1].get("seed") != seed or
-                            chain["executions"][-1].get("layer_id") != layer.layer_id):
-                        raise CandidateInvariantError("In-flight layer execution metadata changed")
-                else:
-                    reservation = (chain["executions"][-1] if chain["executions"] else {})
+        await _reconcile_previous_session(client, chain, directory, output.direction_id, state_path)
+        _discard_legacy_intermediate_pixels(directory, output.direction_id)
+        if chain["last_accepted_layer_id"]:
+            logger.info(
+                "event=progressive_canvas_rebuild reference=%s engine=%s direction=%s "
+                "previous_accepted_layer=%s execution_count=%s",
+                reference_number, output.engine_id, output.direction_id,
+                chain["last_accepted_layer_id"], chain["generation_execution_count"],
+            )
+        chain.update(last_accepted_layer_id=0, last_accepted_image_sha256=None,
+                     last_accepted_image_path=None)
+        write_json(state_path, chain)
+        if 9 - chain["generation_execution_count"] < len(plan.layers):
+            update_output(state, output.engine_id, output.direction_id, "failed",
+                          error="Insufficient execution budget for a fresh four-layer canvas")
+            return False, 0
+        with _working_canvas(chain, state_path, final_path) as scratch:
+            working_path: Path | None = None
+            working_sha: str | None = None
+            for layer in plan.layers:
+                source_path = working_path
+                source_sha = working_sha
+                attempts_in_session = 0
+                record_path = _layer_record_path(directory, output.direction_id, layer.layer_id)
+                while True:
+                    prior_bytes = record_path.read_bytes() if record_path.is_file() else None
+                    prior = json.loads(prior_bytes) if prior_bytes is not None else {}
+                    reservation = chain["executions"][-1] if chain["executions"] else {}
+                    pending_reservation = (
+                        reservation.get("status") == "reserved"
+                        and reservation.get("layer_id") == layer.layer_id
+                        and prior.get("generation_execution_number") != reservation.get("number")
+                    )
+                    if not pending_reservation and chain["generation_execution_count"] >= 9:
+                        update_output(state, output.engine_id, output.direction_id, "failed",
+                                      error="Progressive generation execution budget exhausted")
+                        return False, 0
+                    reason = prior.get("rejection_reason") or prior.get("error") or ""
                     if pending_reservation:
                         execution_number = reservation["number"]
                         seed = reservation["seed"]
                     else:
                         execution_number = chain["generation_execution_count"] + 1
-                        seed = (chain["chain_seed"] if not prior
-                                else secrets.randbits(63))
-                        if prior:
+                        seed = chain["chain_seed"] if attempts_in_session == 0 else secrets.randbits(63)
+                        if attempts_in_session:
                             used_seeds = {item.get("seed") for item in chain["executions"]}
                             while seed in used_seeds:
                                 seed = (seed + 1) % (2**63)
                         chain["generation_execution_count"] = execution_number
-                        chain["executions"].append({"number": execution_number,
-                                                    "layer_id": layer.layer_id, "seed": seed,
-                                                    "status": "reserved"})
+                        chain["executions"].append({
+                            "number": execution_number, "layer_id": layer.layer_id,
+                            "seed": seed, "status": "reserved",
+                        })
                         write_json(state_path, chain)
-                history = summarize_failures(prior or None)
-                attempt = int(prior.get("attempt_count", 0)) + (0 if in_flight else 1)
-                try:
-                    compiled = compile_layer_prompt(spec, layer, attempt, reason,
-                                                    failure_history=history)
-                    profile = select_sampling_profile(output.engine_id, attempt, history)
-                    result = await client.generate_image(
-                        reference_number, output.engine_id, output.direction_id,
-                        compiled.positive, compiled.negative, compiled_prompt=compiled,
-                        spec_sha256=spec.spec_sha256, direction_role=spec.direction_role,
-                        retry_stage=compiled.retry_stage,
-                        failure_category=compiled.failure_category,
-                        sampling_profile=profile, seed_override=seed, layer=layer,
-                        source_image_path=source_path, source_image_sha256=source_sha,
-                        generation_execution_number=execution_number,
-                        chain_seed_before=chain["chain_seed"],
-                    )
-                except (ComfyUIError, OSError, ValueError) as error:
-                    failed = json.loads(record_path.read_text(encoding="utf-8")) if record_path.is_file() else {}
-                    current_execution = failed.get("generation_execution_number") == execution_number
-                    proven_unsubmitted = (isinstance(error, SubmissionRejected) or
-                                          not current_execution and not isinstance(error, SubmissionUncertain))
-                    if proven_unsubmitted:
-                        if isinstance(error, SubmissionRejected) and current_execution:
-                            if prior_bytes is None:
-                                record_path.unlink(missing_ok=True)
-                            else:
-                                write_bytes(record_path, prior_bytes)
-                        if (not chain["executions"] or
-                                chain["executions"][-1].get("number") != execution_number or
-                                chain["executions"][-1].get("status") != "reserved"):
-                            raise CandidateInvariantError("Unsubmitted execution reservation changed") from error
-                        chain["executions"].pop()
-                        chain["generation_execution_count"] -= 1
-                        write_json(state_path, chain)
-                        logger.warning(
-                            "event=progressive_reservation_rolled_back reference=%s engine=%s "
-                            "direction=%s layer=%s execution=%s reason=%s",
+                    history = summarize_failures(prior or None)
+                    attempt = int(prior.get("attempt_count", 0)) + 1
+                    prompt_attempt = attempt if reason else 1
+                    try:
+                        compiled = compile_layer_prompt(spec, layer, prompt_attempt, reason,
+                                                        failure_history=history)
+                        profile = select_sampling_profile(output.engine_id, prompt_attempt, history)
+                        result = await client.generate_image(
                             reference_number, output.engine_id, output.direction_id,
-                            layer.layer_id, execution_number, str(error)[:200],
+                            compiled.positive, compiled.negative, compiled_prompt=compiled,
+                            spec_sha256=spec.spec_sha256, direction_role=spec.direction_role,
+                            retry_stage=compiled.retry_stage, failure_category=compiled.failure_category,
+                            sampling_profile=profile, seed_override=seed, layer=layer,
+                            source_image_path=source_path, source_image_sha256=source_sha,
+                            generation_execution_number=execution_number,
+                            chain_seed_before=chain["chain_seed"], working_directory=scratch,
+                            fresh_canvas=attempts_in_session == 0,
                         )
-                        if isinstance(error, (CandidateInvariantError, ValueError)):
+                    except (ComfyUIError, OSError, ValueError) as error:
+                        failed = json.loads(record_path.read_text(encoding="utf-8")) if record_path.is_file() else {}
+                        current = failed.get("generation_execution_number") == execution_number
+                        unsubmitted = isinstance(error, SubmissionRejected) or (
+                            not current and not isinstance(error, SubmissionUncertain))
+                        if unsubmitted:
+                            if isinstance(error, SubmissionRejected) and current:
+                                if prior_bytes is None:
+                                    record_path.unlink(missing_ok=True)
+                                else:
+                                    write_bytes(record_path, prior_bytes)
+                            if chain["executions"][-1].get("number") != execution_number:
+                                raise CandidateInvariantError("Unsubmitted reservation changed") from error
+                            chain["executions"].pop()
+                            chain["generation_execution_count"] -= 1
+                            write_json(state_path, chain)
+                            logger.warning(
+                                "event=progressive_reservation_rolled_back reference=%s engine=%s "
+                                "direction=%s layer=%s execution=%s reason=%s",
+                                reference_number, output.engine_id, output.direction_id,
+                                layer.layer_id, execution_number, str(error)[:200],
+                            )
+                            if isinstance(error, (CandidateInvariantError, ValueError)):
+                                raise
+                            raise ProgressiveInterruption(str(error)) from error
+                        if isinstance(error, CandidateInvariantError):
                             raise
-                        raise ProgressiveInterruption(str(error)) from error
-                    if isinstance(error, CandidateInvariantError):
-                        raise
-                    if not current_execution:
-                        chain["executions"][-1]["status"] = "in_flight"
+                        entry = chain["executions"][-1]
+                        entry.update(status=failed.get("status", "in_flight") if current else "in_flight",
+                                     prompt_id=failed.get("prompt_id"),
+                                     workflow_sha256=failed.get("workflow_sha256"),
+                                     failure_category=failed.get("failure_category"))
                         write_json(state_path, chain)
-                        raise ProgressiveInterruption(str(error)) from error
-                    if failed.get("chain_seed_after") != chain["chain_seed"]:
-                        failed["chain_seed_after"] = chain["chain_seed"]
-                        write_json(record_path, failed)
-                    chain["executions"][-1]["status"] = failed.get("status", "failed")
-                    chain["executions"][-1]["failure_category"] = failed.get("failure_category")
-                    write_json(state_path, chain)
-                    if not failed.get("prompt_id") or failed.get("status") not in {
-                            "rejected", "runtime_failed", "failed"}:
-                        logger.warning(
-                            "event=progressive_submission_unresolved reference=%s engine=%s "
-                            "direction=%s layer=%s execution=%s reason=%s",
-                            reference_number, output.engine_id, output.direction_id,
-                            layer.layer_id, execution_number, str(error)[:200],
+                        confirmed_failure = (
+                            failed.get("status") == "rejected"
+                            or (failed.get("status") == "runtime_failed"
+                                and (failed.get("remote_status") or {}).get("status_str") == "error")
                         )
-                        raise ProgressiveInterruption(str(error)) from error
-                    if chain["generation_execution_count"] >= 9:
-                        update_output(state, output.engine_id, output.direction_id, "failed",
-                                      error=failed.get("rejection_reason") or str(error))
-                        return False, 0
-                    continue
-                generated = generated or not result.get("reused")
-                chain["executions"][-1]["status"] = "accepted"
-                break
-            path = _verified_layer_source(directory, output.direction_id, layer.layer_id,
-                                          result["sha256"], spec.spec_sha256, output.engine_id)
-            chain.update(last_accepted_layer_id=layer.layer_id,
-                         last_accepted_image_path=str(path),
-                         last_accepted_image_sha256=result["sha256"],
-                         chain_seed=result["seed"])
-            write_json(state_path, chain)
+                        if not current or not failed.get("prompt_id") or not confirmed_failure:
+                            logger.warning(
+                                "event=progressive_submission_unresolved reference=%s engine=%s "
+                                "direction=%s layer=%s execution=%s reason=%s",
+                                reference_number, output.engine_id, output.direction_id,
+                                layer.layer_id, execution_number, str(error)[:200],
+                            )
+                            raise ProgressiveInterruption(str(error)) from error
+                        attempts_in_session += 1
+                        if chain["generation_execution_count"] >= 9:
+                            update_output(state, output.engine_id, output.direction_id, "failed",
+                                          error=failed.get("rejection_reason") or str(error))
+                            return False, 0
+                        continue
+                    canvas = Path(result["working_image_path"])
+                    _verified_working_image(canvas, result["sha256"], output.engine_id)
+                    if source_path is not None:
+                        source_path.unlink(missing_ok=True)
+                    working_path = canvas
+                    working_sha = result["sha256"]
+                    generated = generated or not result.get("reused")
+                    chain["executions"][-1].update(
+                        status="accepted", prompt_id=result.get("prompt_id"),
+                        workflow_sha256=result.get("workflow_sha256"),
+                        attempt_count=result.get("attempt_count"),
+                    )
+                    chain.update(last_accepted_layer_id=layer.layer_id,
+                                 last_accepted_image_sha256=working_sha, chain_seed=result["seed"])
+                    write_json(state_path, chain)
+                    break
 
-    final = json.loads(_layer_record_path(directory, output.direction_id, 4).read_text(encoding="utf-8"))
-    output.seed = final["seed"]
-    output.prompt_id = final["prompt_id"]
-    output.workflow_sha256 = final["workflow_sha256"]
-    update_output(state, output.engine_id, output.direction_id, "complete",
-                  final["output_path"], final["sha256"])
+            assert working_path is not None and working_sha is not None
+            _verified_working_image(working_path, working_sha, output.engine_id)
+            write_bytes(final_path, working_path.read_bytes())
+            final_record = json.loads(final_record_path.read_text(encoding="utf-8"))
+            final_record["output_path"] = str(final_path)
+            write_json(final_record_path, final_record)
+            output.seed = final_record["seed"]
+            output.prompt_id = final_record["prompt_id"]
+            output.workflow_sha256 = final_record["workflow_sha256"]
+            update_output(state, output.engine_id, output.direction_id, "complete",
+                          str(final_path), working_sha)
     return True, int(generated)
 
 

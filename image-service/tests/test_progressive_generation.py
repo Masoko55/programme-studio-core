@@ -42,8 +42,16 @@ class FakeClient:
     async def generate_image(self, reference, engine, direction, _positive, _negative, **kwargs):
         layer = kwargs["layer"]
         source = kwargs["source_image_path"]
+        scratch = kwargs["working_directory"]
+        source_sha = hashlib.sha256(source.read_bytes()).hexdigest() if source else None
         self.calls.append({"layer": layer.layer_id, "source": source,
-                           "seed": kwargs["seed_override"], "denoise": layer.denoise})
+                           "source_sha": source_sha, "expected_sha": kwargs["source_image_sha256"],
+                           "seed": kwargs["seed_override"], "denoise": layer.denoise,
+                           "execution": kwargs["generation_execution_number"],
+                           "scratch": scratch, "source_exists": source.is_file() if source else None,
+                           "older_released": not (scratch / f"image-{direction.lower()}.layer-{layer.layer_id - 2}.png").exists()
+                           if layer.layer_id >= 3 else None,
+                           "final_exists": (self.directory / f"image-{direction.lower()}.png").exists()})
         if layer.layer_id == self.stop_layer:
             raise ComfyUIError("Transport not ready")
         suffix = f".layer-{layer.layer_id}" if layer.layer_id < 4 else ""
@@ -53,16 +61,14 @@ class FakeClient:
         attempt = prior.get("attempt_count", 0) + 1
         if layer.layer_id == self.fail_layer and self.fail_times:
             self.fail_times -= 1
-            rejected = self.directory / f"{stem}.attempt-{attempt:02d}.rejected.png"
-            Image.new("RGB", (16, 24), "red").save(rejected)
             write_json(record_path, {"status": "rejected", "attempt_count": attempt,
                                      "seed": kwargs["seed_override"], "layer_id": layer.layer_id,
                                      "generation_execution_number": kwargs["generation_execution_number"],
                                      "prompt_id": f"prompt-{len(self.calls)}",
-                                     "generated_output_sha256": hashlib.sha256(rejected.read_bytes()).hexdigest(),
+                                     "generated_output_sha256": hashlib.sha256(b"rejected").hexdigest(),
                                      "rejection_reason": "MOTIF_DRIFT: missing motif"})
             raise ComfyUIError("MOTIF_DRIFT: missing motif")
-        image_path = self.directory / f"{stem}.png"
+        image_path = scratch / f"{stem}.png"
         Image.new("RGB", (16, 24), (layer.layer_id * 40, 80, 100)).save(image_path)
         sha = hashlib.sha256(image_path.read_bytes()).hexdigest()
         record = {"status": "complete", "reference_number": reference,
@@ -70,10 +76,16 @@ class FakeClient:
                   "candidate_spec_sha256": kwargs["spec_sha256"], "sha256": sha,
                   "generation_execution_number": kwargs["generation_execution_number"],
                   "seed": kwargs["seed_override"], "attempt_count": attempt,
-                  "output_path": str(image_path), "prompt_id": f"prompt-{len(self.calls)}",
+                  "output_path": None, "prompt_id": f"prompt-{len(self.calls)}",
                   "workflow_sha256": "workflow", "reused": False}
         write_json(record_path, record)
-        return record
+        return {**record, "working_image_path": str(image_path)}
+
+    async def recover_submission(self, _request_id):
+        return "recovered-prompt"
+
+    async def _wait_for_generation(self, _prompt_id, _record, _record_path):
+        return {"status": {"completed": True}}
 
 
 class ProgressiveGenerationTests(unittest.TestCase):
@@ -154,7 +166,7 @@ class ProgressiveGenerationTests(unittest.TestCase):
         with patch.object(settings, "programme_data_path", self.root):
             persist_image_job_state(state)
 
-    def test_execute_image_job_resumes_progressive_transport_interruption(self):
+    def test_execute_image_job_rebuilds_after_progressive_transport_interruption(self):
         self.persist_job()
         first = FakeClient(self.directory, stop_layer=3)
         interrupted = self.run_job(first)
@@ -163,14 +175,17 @@ class ProgressiveGenerationTests(unittest.TestCase):
         resumed = FakeClient(self.directory)
         complete = self.run_job(resumed)
         self.assertEqual(complete.outputs[0].status, "complete")
-        self.assertEqual([call["layer"] for call in resumed.calls], [3, 4])
-        self.assertEqual(resumed.calls[0]["source"], self.directory / "image-b.layer-2.png")
+        self.assertEqual([call["layer"] for call in resumed.calls], [1, 2, 3, 4])
+        self.assertEqual([call["execution"] for call in resumed.calls], [3, 4, 5, 6])
+        self.assertFalse(list(self.directory.glob("image-b.layer-*.png")))
 
-    def test_execute_image_job_does_not_resume_corrupt_progressive_source(self):
+    def test_execute_image_job_does_not_resume_corrupt_progressive_state(self):
         self.persist_job()
         self.assertEqual(self.run_job(FakeClient(self.directory, stop_layer=3)).outputs[0].status,
                          "pending")
-        (self.directory / "image-b.layer-2.png").write_bytes(b"corrupt")
+        chain = self.chain_state()
+        chain["candidate_spec_sha256"] = "corrupt"
+        write_json(self.directory / "image-b.progressive.json", chain)
         resumed = FakeClient(self.directory)
         self.assertEqual(self.run_job(resumed).outputs[0].status, "failed")
         self.assertEqual(resumed.calls, [])
@@ -181,10 +196,14 @@ class ProgressiveGenerationTests(unittest.TestCase):
             self.run_chain(client)
         chain = self.chain_state()
         self.assertEqual(chain["generation_execution_count"], 1)
-        self.assertEqual(chain["last_accepted_layer_id"], 1)
+        self.assertEqual(chain["last_accepted_layer_id"], 0)
         self.assertEqual(chain["chain_seed"], client.calls[0]["seed"])
         self.assertFalse((self.directory / "image-b.layer-2.json").exists())
-        self.assertEqual(self.run_chain(FakeClient(self.directory)), (True, 1))
+        self.assertFalse(client.calls[0]["scratch"].exists())
+        resumed = FakeClient(self.directory)
+        self.assertEqual(self.run_chain(resumed), (True, 1))
+        self.assertEqual([call["layer"] for call in resumed.calls], [1, 2, 3, 4])
+        self.assertEqual([call["execution"] for call in resumed.calls], [2, 3, 4, 5])
 
     def test_retry_upload_failure_before_submission_does_not_consume_execution(self):
         class UploadFailsAfterRejection(FakeClient):
@@ -207,12 +226,12 @@ class ProgressiveGenerationTests(unittest.TestCase):
         self.assertEqual(record_path.read_bytes(), prior)
         resumed = FakeClient(self.directory)
         self.assertEqual(self.run_chain(resumed), (True, 1))
-        self.assertEqual(resumed.calls[0]["layer"], 2)
-        self.assertEqual(resumed.calls[0]["source"], self.directory / "image-b.layer-1.png")
-        self.assertNotEqual(resumed.calls[0]["seed"], chain["chain_seed"])
+        self.assertEqual([call["layer"] for call in resumed.calls], [1, 2, 3, 4])
+        self.assertEqual(resumed.calls[0]["seed"], chain["chain_seed"])
+        self.assertEqual([call["execution"] for call in resumed.calls], [3, 4, 5, 6])
         self.assertEqual(json.loads(record_path.read_text())["attempt_count"], 2)
 
-    def test_restart_reuses_reserved_retry_with_older_rejected_record(self):
+    def test_restart_discards_unsubmitted_reservation_then_rebuilds(self):
         class InterruptAfterRejection(FakeClient):
             async def generate_image(self, reference, engine, direction, positive, negative, **kwargs):
                 if kwargs["layer"].layer_id == 2 and self.fail_times == 0:
@@ -227,7 +246,7 @@ class ProgressiveGenerationTests(unittest.TestCase):
         self.assertEqual(json.loads((self.directory / "image-b.layer-2.json").read_text())[
             "generation_execution_number"], 2)
         self.assertEqual(self.run_chain(FakeClient(self.directory)), (True, 1))
-        self.assertEqual(self.chain_state()["generation_execution_count"], 5)
+        self.assertEqual(self.chain_state()["generation_execution_count"], 6)
 
     def test_uncertain_submission_preserves_reserved_execution(self):
         class UncertainClient(FakeClient):
@@ -235,7 +254,8 @@ class ProgressiveGenerationTests(unittest.TestCase):
                 if kwargs["layer"].layer_id == 2:
                     write_json(self.directory / "image-b.layer-2.json", {
                         "status": "prepared", "generation_execution_number": kwargs["generation_execution_number"],
-                        "attempt_count": 1, "seed": kwargs["seed_override"]})
+                        "attempt_count": 1, "seed": kwargs["seed_override"],
+                        "request_id": "uncertain-request"})
                     raise SubmissionUncertain("prompt outcome unknown")
                 return await super().generate_image(reference, engine, direction,
                                                     positive, negative, **kwargs)
@@ -245,7 +265,31 @@ class ProgressiveGenerationTests(unittest.TestCase):
         self.assertEqual(self.chain_state()["generation_execution_count"], 2)
         self.assertEqual(self.chain_state()["executions"][-1]["status"], "prepared")
         self.assertEqual(self.run_chain(FakeClient(self.directory)), (True, 1))
-        self.assertEqual(self.chain_state()["generation_execution_count"], 4)
+        self.assertEqual(self.chain_state()["generation_execution_count"], 6)
+
+    def test_unresolved_submission_blocks_new_canvas(self):
+        class UncertainClient(FakeClient):
+            async def generate_image(self, reference, engine, direction, positive, negative, **kwargs):
+                if kwargs["layer"].layer_id == 2:
+                    write_json(self.directory / "image-b.layer-2.json", {
+                        "status": "prepared", "generation_execution_number": kwargs["generation_execution_number"],
+                        "attempt_count": 1, "seed": kwargs["seed_override"],
+                        "request_id": "uncertain-request"})
+                    raise SubmissionUncertain("prompt outcome unknown")
+                return await super().generate_image(reference, engine, direction,
+                                                    positive, negative, **kwargs)
+
+        class StillUnresolved(FakeClient):
+            async def recover_submission(self, _request_id):
+                return None
+
+        with self.assertRaises(ComfyUIError):
+            self.run_chain(UncertainClient(self.directory))
+        resumed = StillUnresolved(self.directory)
+        with self.assertRaises(ComfyUIError):
+            self.run_chain(resumed)
+        self.assertEqual(resumed.calls, [])
+        self.assertEqual(self.chain_state()["generation_execution_count"], 2)
 
     def test_submitted_progressive_execution_is_not_double_counted_after_restart(self):
         class SubmittedClient(FakeClient):
@@ -262,7 +306,35 @@ class ProgressiveGenerationTests(unittest.TestCase):
             self.run_chain(SubmittedClient(self.directory))
         self.assertEqual(self.chain_state()["generation_execution_count"], 2)
         self.assertEqual(self.run_chain(FakeClient(self.directory)), (True, 1))
-        self.assertEqual(self.chain_state()["generation_execution_count"], 4)
+        self.assertEqual(self.chain_state()["generation_execution_count"], 6)
+
+    def test_timed_out_submitted_execution_is_reconciled_before_rebuild(self):
+        class TimedOutClient(FakeClient):
+            async def generate_image(self, reference, engine, direction, positive, negative, **kwargs):
+                if kwargs["layer"].layer_id == 2:
+                    write_json(self.directory / "image-b.layer-2.json", {
+                        "status": "runtime_failed", "generation_execution_number": kwargs["generation_execution_number"],
+                        "attempt_count": 1, "seed": kwargs["seed_override"],
+                        "prompt_id": "accepted-id", "error": "ComfyUI generation timed out."})
+                    raise ComfyUIError("ComfyUI generation timed out.")
+                return await super().generate_image(reference, engine, direction,
+                                                    positive, negative, **kwargs)
+
+        class StillRunning(FakeClient):
+            async def _wait_for_generation(self, _prompt_id, _record, _record_path):
+                raise ComfyUIError("history still unavailable")
+
+        with self.assertRaises(ComfyUIError):
+            self.run_chain(TimedOutClient(self.directory))
+        self.assertEqual(self.chain_state()["generation_execution_count"], 2)
+        resumed = StillRunning(self.directory)
+        with self.assertRaises(ComfyUIError):
+            self.run_chain(resumed)
+        self.assertEqual(resumed.calls, [])
+        self.assertEqual(self.chain_state()["generation_execution_count"], 2)
+        complete = FakeClient(self.directory)
+        self.assertEqual(self.run_chain(complete), (True, 1))
+        self.assertEqual([call["execution"] for call in complete.calls], [3, 4, 5, 6])
 
     def test_definite_prompt_rejection_rolls_back_current_reservation(self):
         class RejectedClient(FakeClient):
@@ -288,7 +360,8 @@ class ProgressiveGenerationTests(unittest.TestCase):
                     write_json(self.directory / "image-b.layer-2.json", {
                         "status": "runtime_failed", "generation_execution_number": kwargs["generation_execution_number"],
                         "attempt_count": 1, "seed": kwargs["seed_override"],
-                        "error": "execution_error", "prompt_id": "accepted-id"})
+                        "error": "execution_error", "prompt_id": "accepted-id",
+                        "remote_status": {"status_str": "error"}})
                     raise ComfyUIError("execution_error")
                 return await super().generate_image(reference, engine, direction,
                                                     positive, negative, **kwargs)
@@ -306,9 +379,13 @@ class ProgressiveGenerationTests(unittest.TestCase):
         self.assertEqual([call["denoise"] for call in client.calls], [None, .55, .40, .25])
         self.assertEqual(len({call["seed"] for call in client.calls}), 1)
         for index in range(1, 4):
-            self.assertEqual(client.calls[index]["source"],
-                             self.directory / f"image-b.layer-{index}.png")
+            self.assertEqual(client.calls[index]["source_sha"], client.calls[index]["expected_sha"])
+            self.assertTrue(client.calls[index]["source_exists"])
+            self.assertNotEqual(client.calls[index]["source"].parent, self.directory)
         self.assertTrue((self.directory / "image-b.png").is_file())
+        self.assertFalse(list(self.directory.glob("image-b.layer-*.png")))
+        self.assertFalse(client.calls[0]["scratch"].exists())
+        self.assertTrue(client.calls[2]["older_released"])
         chain = json.loads((self.directory / "image-b.progressive.json").read_text())
         self.assertEqual(chain["generation_execution_count"], 4)
         self.assertEqual(chain["last_accepted_layer_id"], 4)
@@ -318,7 +395,7 @@ class ProgressiveGenerationTests(unittest.TestCase):
         self.assertEqual(self.run_chain(client), (True, 1))
         self.assertEqual([call["layer"] for call in client.calls], [1, 2, 3, 3, 4])
         self.assertEqual(client.calls[2]["source"], client.calls[3]["source"])
-        self.assertEqual(client.calls[2]["source"], self.directory / "image-b.layer-2.png")
+        self.assertEqual(client.calls[2]["source_sha"], client.calls[3]["source_sha"])
         self.assertNotEqual(client.calls[2]["seed"], client.calls[3]["seed"])
         self.assertEqual(client.calls[3]["seed"], client.calls[4]["seed"])
 
@@ -328,11 +405,9 @@ class ProgressiveGenerationTests(unittest.TestCase):
             self.assertEqual(self.run_chain(client), (True, 1))
         self.assertEqual([call["seed"] for call in client.calls], [100, 100, 987, 987, 987])
         self.assertEqual([call["layer"] for call in client.calls], [1, 2, 2, 3, 4])
-        accepted = self.directory / "image-b.layer-2.png"
-        rejected = self.directory / "image-b.layer-2.attempt-01.rejected.png"
-        self.assertEqual(client.calls[3]["source"], accepted)
-        self.assertNotEqual(hashlib.sha256(accepted.read_bytes()).hexdigest(),
-                            hashlib.sha256(rejected.read_bytes()).hexdigest())
+        self.assertEqual(client.calls[3]["source_sha"], client.calls[3]["expected_sha"])
+        self.assertNotEqual(client.calls[3]["source_sha"], hashlib.sha256(b"rejected").hexdigest())
+        self.assertFalse(list(self.directory.glob("image-b.layer-*.png")))
         chain = json.loads((self.directory / "image-b.progressive.json").read_text())
         self.assertEqual(chain["generation_execution_count"], 5)
         self.assertEqual(chain["chain_seed"], 987)
@@ -349,9 +424,9 @@ class ProgressiveGenerationTests(unittest.TestCase):
                 self.assertIsNone(client.calls[0]["source"])
                 for layer_id in (2, 3, 4):
                     source = client.calls[layer_id - 1]["source"]
-                    self.assertEqual(source, self.directory / f"image-b.layer-{layer_id - 1}.png")
+                    self.assertEqual(source.parent, client.calls[0]["scratch"])
                     previous = json.loads((self.directory / f"image-b.layer-{layer_id - 1}.json").read_text())
-                    self.assertEqual(hashlib.sha256(source.read_bytes()).hexdigest(), previous["sha256"])
+                    self.assertEqual(client.calls[layer_id - 1]["source_sha"], previous["sha256"])
 
     def test_budget_never_submits_execution_ten(self):
         client = FakeClient(self.directory, fail_layer=2, fail_times=20)
@@ -361,25 +436,121 @@ class ProgressiveGenerationTests(unittest.TestCase):
             "generation_execution_count"], 9)
         self.assertFalse((self.directory / "image-b.png").exists())
 
-    def test_restart_resumes_from_verified_accepted_layer(self):
+    def test_layer_count_is_always_four_regardless_of_prompt_length_or_complexity(self):
+        names = ["foundation", "identity_and_motifs", "depth_and_finish", "final_integration"]
+        for engine in (settings.engine_1_id, settings.engine_2_id, settings.engine_3_id):
+            for variant in ("short", "long", "no_motif", "many_motifs"):
+                with self.subTest(engine=engine, variant=variant):
+                    source = document()
+                    if variant == "short":
+                        source["brief"].update(theme="soft geometry", background_inspiration="soft geometry",
+                                               theme_reference_treatment="")
+                        source["directions"][0]["direction"]["positive_prompt"] = "soft geometry"
+                    elif variant == "long":
+                        source["brief"]["creative_description"] = "layered celebration " * 30
+                    elif variant == "no_motif":
+                        source["brief"].update(theme="quiet celebration", background_inspiration="soft colour fields",
+                                               theme_reference_treatment="")
+                        source["directions"][0]["direction"]["positive_prompt"] = "soft colour fields"
+                    else:
+                        source["brief"]["theme_reference_treatment"] = "layered arcs, rings, and fine lines"
+                    spec = build_candidate_spec(source, engine, self.direction)
+                    plan = build_layer_plan(spec)
+                    self.assertEqual([layer.layer_id for layer in plan.layers], [1, 2, 3, 4])
+                    self.assertEqual([layer.name for layer in plan.layers], names)
+
+    def test_layer_two_runs_without_inventing_missing_motifs(self):
+        source = document()
+        source["brief"].update(theme="quiet celebration", background_inspiration="soft colour fields",
+                               theme_reference_treatment="")
+        source["directions"][0]["direction"]["positive_prompt"] = "soft colour fields"
+        client = FakeClient(self.directory)
+        with patch.object(settings, "programme_data_path", self.root), \
+             patch("app.services.image_execution.ComfyUIClient", return_value=client), \
+             patch("app.services.image_execution._workflow_dimensions", return_value=(16, 24)), \
+             patch("app.services.image_execution.update_output"):
+            self.assertEqual(asyncio.run(_attempt_progressive_output(
+                state=SimpleNamespace(), document=source, output=self.output,
+                reference_number="ABCDEF-123456")), (True, 1))
+        self.assertEqual([call["layer"] for call in client.calls], [1, 2, 3, 4])
+        spec = build_candidate_spec(source, self.engine, self.direction)
+        identity = compile_layer_prompt(spec, build_layer_plan(spec).layers[1], 1)
+        self.assertNotIn("spiderweb", identity.positive.casefold())
+
+    def test_final_layer_retry_keeps_source_and_final_absent_until_pass(self):
+        client = FakeClient(self.directory, fail_layer=4, fail_times=1)
+        self.assertEqual(self.run_chain(client), (True, 1))
+        self.assertEqual([call["layer"] for call in client.calls], [1, 2, 3, 4, 4])
+        self.assertEqual(client.calls[3]["source_sha"], client.calls[4]["source_sha"])
+        self.assertFalse(client.calls[3]["final_exists"])
+        self.assertFalse(client.calls[4]["final_exists"])
+        self.assertTrue((self.directory / "image-b.png").is_file())
+
+    def test_restart_requires_four_remaining_executions(self):
+        with self.assertRaises(ComfyUIError):
+            self.run_chain(FakeClient(self.directory, stop_layer=3))
+        chain_path = self.directory / "image-b.progressive.json"
+        chain = self.chain_state()
+        for number in range(3, 7):
+            chain["executions"].append({"number": number, "layer_id": 3,
+                                        "seed": chain["chain_seed"], "status": "failed"})
+        chain["generation_execution_count"] = 6
+        write_json(chain_path, chain)
+        resumed = FakeClient(self.directory)
+        self.assertEqual(self.run_chain(resumed), (False, 0))
+        self.assertEqual(resumed.calls, [])
+        self.assertEqual(self.chain_state()["generation_execution_count"], 6)
+
+    def test_exactly_four_remaining_executions_complete_rebuild(self):
+        with self.assertRaises(ComfyUIError):
+            self.run_chain(FakeClient(self.directory, stop_layer=3))
+        chain_path = self.directory / "image-b.progressive.json"
+        chain = self.chain_state()
+        for number in range(3, 6):
+            chain["executions"].append({"number": number, "layer_id": 3,
+                                        "seed": chain["chain_seed"], "status": "failed"})
+        chain["generation_execution_count"] = 5
+        write_json(chain_path, chain)
+        resumed = FakeClient(self.directory)
+        self.assertEqual(self.run_chain(resumed), (True, 1))
+        self.assertEqual([call["execution"] for call in resumed.calls], [6, 7, 8, 9])
+        self.assertEqual(self.chain_state()["generation_execution_count"], 9)
+
+    def test_successful_canvas_has_one_durable_image_write_and_no_temp_path_metadata(self):
+        from app.services import image_execution as execution
+        from app.services.atomic import write_bytes as atomic_write_bytes
+
+        client = FakeClient(self.directory)
+        with patch.object(execution, "write_bytes", wraps=atomic_write_bytes) as writes:
+            self.assertEqual(self.run_chain(client), (True, 1))
+        self.assertEqual([call.args[0] for call in writes.call_args_list],
+                         [self.directory / "image-b.png"])
+        self.assertEqual(list(self.directory.glob("*.png")), [self.directory / "image-b.png"])
+        for path in self.directory.glob("*.json"):
+            self.assertNotIn("programme-canvas-", path.read_text())
+        self.assertEqual([entry["layer_id"] for entry in self.chain_state()["executions"]],
+                         [1, 2, 3, 4])
+
+    def test_restart_rebuilds_from_layer_one_after_canvas_loss(self):
         first = FakeClient(self.directory, stop_layer=3)
         with self.assertRaises(ComfyUIError):
             self.run_chain(first)
         self.assertEqual([call["layer"] for call in first.calls], [1, 2, 3])
         resumed = FakeClient(self.directory)
         self.assertEqual(self.run_chain(resumed), (True, 1))
-        self.assertEqual([call["layer"] for call in resumed.calls], [3, 4])
-        self.assertEqual(resumed.calls[0]["source"], self.directory / "image-b.layer-2.png")
+        self.assertEqual([call["layer"] for call in resumed.calls], [1, 2, 3, 4])
+        self.assertEqual([call["execution"] for call in resumed.calls], [3, 4, 5, 6])
+        self.assertEqual(resumed.calls[0]["seed"], self.chain_state()["chain_seed"])
 
-    def test_corrupt_accepted_source_cannot_continue(self):
+    def test_legacy_intermediate_pixels_are_not_reused_after_restart(self):
         first = FakeClient(self.directory, stop_layer=3)
         with self.assertRaises(ComfyUIError):
             self.run_chain(first)
         (self.directory / "image-b.layer-2.png").write_bytes(b"corrupt")
         resumed = FakeClient(self.directory)
-        with self.assertRaisesRegex(ComfyUIError, "SHA-256"):
-            self.run_chain(resumed)
-        self.assertEqual(resumed.calls, [])
+        self.assertEqual(self.run_chain(resumed), (True, 1))
+        self.assertEqual(resumed.calls[0]["layer"], 1)
+        self.assertFalse((self.directory / "image-b.layer-2.png").exists())
 
     def test_in_flight_layer_reuses_reserved_execution_after_restart(self):
         first = FakeClient(self.directory, stop_layer=3)
@@ -395,12 +566,13 @@ class ProgressiveGenerationTests(unittest.TestCase):
         write_json(self.directory / "image-b.layer-3.json", {
             "status": "prepared", "generation_execution_number": 3,
             "layer_id": 3, "seed": chain["chain_seed"], "attempt_count": 1,
+            "request_id": "recover-3",
         })
         resumed = FakeClient(self.directory)
         self.assertEqual(self.run_chain(resumed), (True, 1))
-        self.assertEqual([call["layer"] for call in resumed.calls], [3, 4])
+        self.assertEqual([call["layer"] for call in resumed.calls], [1, 2, 3, 4])
         self.assertEqual(resumed.calls[0]["seed"], chain["chain_seed"])
-        self.assertEqual(json.loads(chain_path.read_text())["generation_execution_count"], 4)
+        self.assertEqual(json.loads(chain_path.read_text())["generation_execution_count"], 7)
 
     def test_plan_and_prompts_activate_future_dimensions_cumulatively(self):
         source = document()
@@ -557,7 +729,8 @@ class ProgressiveGenerationTests(unittest.TestCase):
                     record, False, image_path, candidate, {}, ("royal blue", "red"), layer)
         recovery.assert_not_called()
         self.assertFalse(image_path.exists())
-        self.assertTrue((self.directory / "image-b.layer-1.attempt-01.rejected.png").exists())
+        self.assertFalse((self.directory / "image-b.layer-1.attempt-01.rejected.png").exists())
+        self.assertIsNone(record["rejected_image_path"])
 
     def test_intermediate_hard_failures_never_create_accepted_source(self):
         spec = build_candidate_spec(document(), self.engine, self.direction)
@@ -585,14 +758,17 @@ class ProgressiveGenerationTests(unittest.TestCase):
         layer = build_layer_plan(spec).layers[1]
         compiled = compile_layer_prompt(spec, layer, 1)
         client = ComfyUIClient()
-        source = self.directory / "image-b.layer-1.png"
+        scratch = self.root / "working"
+        scratch.mkdir()
+        source = scratch / "image-b.layer-1.png"
 
         async def download(_history, _workflow, _record, _record_path, image_path):
             candidate = image_path.with_suffix(".download.part")
             Image.new("RGB", (16, 24), "blue").save(candidate, format="PNG")
             return {"filename": "remote.png", "type": "output"}, candidate
 
-        def validate(_record, _retry, image_path, candidate, _descriptor, _palette, passed_layer):
+        def validate(_record, _retry, image_path, candidate, _descriptor, _palette,
+                     passed_layer, _record_path, _peer_directory):
             self.assertEqual(passed_layer, layer)
             candidate.replace(image_path)
             return {"sha256": hashlib.sha256(image_path.read_bytes()).hexdigest()}, None, False, None
@@ -609,11 +785,14 @@ class ProgressiveGenerationTests(unittest.TestCase):
                 compiled.positive, compiled.negative, compiled_prompt=compiled,
                 spec_sha256=spec.spec_sha256, layer=layer,
                 source_image_path=source, source_image_sha256="a" * 64,
-                generation_execution_number=2, chain_seed_before=123, seed_override=123))
+                generation_execution_number=2, chain_seed_before=123, seed_override=123,
+                working_directory=scratch))
         self.assertEqual(result["workflow"]["90"]["inputs"]["image"], "verified-input.png")
         self.assertEqual(result["workflow"]["3"]["inputs"]["denoise"], .55)
         self.assertEqual(result["generation_execution_number"], 2)
         self.assertEqual(result["source_image_sha256"], "a" * 64)
-        self.assertTrue((self.directory / "image-b.layer-2.png").is_file())
+        self.assertTrue((scratch / "image-b.layer-2.png").is_file())
+        self.assertFalse((self.directory / "image-b.layer-2.png").exists())
+        self.assertIsNone(json.loads((self.directory / "image-b.layer-2.json").read_text())["source_image_path"])
         self.assertFalse((self.directory / "image-b.png").exists())
         asyncio.run(client.http.aclose())

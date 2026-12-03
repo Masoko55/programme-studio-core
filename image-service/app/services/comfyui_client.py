@@ -2758,7 +2758,7 @@ class ComfyUIClient:
 
         return prompt_id
 
-    def _validate_downloaded_candidate(self, record: dict, retrying_candidate: bool, image_path: Path, candidate_path: Path, descriptor: dict, palette: tuple[str | None, str | None], layer: LayerSpec | None = None) -> tuple[dict, dict | None, bool, str | None]:
+    def _validate_downloaded_candidate(self, record: dict, retrying_candidate: bool, image_path: Path, candidate_path: Path, descriptor: dict, palette: tuple[str | None, str | None], layer: LayerSpec | None = None, record_path: Path | None = None, peer_directory: Path | None = None) -> tuple[dict, dict | None, bool, str | None]:
         reference_number = record["reference_number"]
         engine_id = record["engine_id"]
         direction_id = record["direction_id"]
@@ -2772,7 +2772,7 @@ class ComfyUIClient:
         except FileNotFoundError:
             # Legacy fixture records can be validated without a prompts file.
             visual_design = None
-        record_path = image_path.with_suffix(".json")
+        record_path = record_path or image_path.with_suffix(".json")
         primary_colour, secondary_colour = palette
         raw_validation = None
         normalized_path = image_path.with_suffix(".normalized.part.png")
@@ -2786,7 +2786,7 @@ class ComfyUIClient:
         conditioning = record.get("template_conditioning") or {}
         adherence = None
         peer_paths = [
-            image_path.with_name(f"image-{letter}.png")
+            (peer_directory or image_path.parent) / f"image-{letter}.png"
             for letter in "abc" if letter != direction_id.lower()
         ]
         peers = [path for path in peer_paths if path.is_file()]
@@ -3026,7 +3026,8 @@ class ComfyUIClient:
                     rejected_path = image_path.with_name(
                         f"{image_path.stem}.attempt-{record['attempt_count']:02d}.rejected.png"
                     )
-                    write_bytes(rejected_path, candidate_path.read_bytes())
+                    if layer is None:
+                        write_bytes(rejected_path, candidate_path.read_bytes())
                     record.update(
                         status=(
                             "rejected"
@@ -3043,7 +3044,7 @@ class ComfyUIClient:
                         remote_image=(
                             descriptor
                         ),
-                        rejected_image_path=str(rejected_path),
+                        rejected_image_path=str(rejected_path) if layer is None else None,
                     )
                     record["secondary_failure_categories"] = [
                         item for item in record["all_failure_categories"]
@@ -3202,7 +3203,7 @@ class ComfyUIClient:
 
         return descriptor, candidate_path
 
-    def _load_existing_candidate(self, record_path: Path, image_path: Path, spec_sha256: str | None, reference_number: str, engine_id: str, direction_id: str, layer: LayerSpec | None = None) -> tuple[dict | None, dict | None]:
+    def _load_existing_candidate(self, record_path: Path, image_path: Path, spec_sha256: str | None, reference_number: str, engine_id: str, direction_id: str, layer: LayerSpec | None = None, fresh_canvas: bool = False) -> tuple[dict | None, dict | None]:
         previous = (
             json.loads(
                 record_path.read_text(
@@ -3241,6 +3242,7 @@ class ComfyUIClient:
                 "status"
             )
             == "complete"
+            and not fresh_canvas
         ):
             try:
                 spec = build_candidate_spec(load_prompts_document(reference_number), engine_id, direction_id)
@@ -3498,10 +3500,15 @@ class ComfyUIClient:
         source_image_sha256: str | None = None,
         generation_execution_number: int | None = None,
         chain_seed_before: int | None = None,
+        working_directory: Path | None = None,
+        fresh_canvas: bool = False,
     ) -> dict:
         workflow_name(
             engine_id
         )
+
+        if layer is not None and working_directory is None:
+            raise ValueError("Progressive generation requires an ephemeral working directory")
 
         if (
             direction_id
@@ -3540,7 +3547,7 @@ class ComfyUIClient:
         )
 
         image_path = (
-            directory
+            (working_directory if layer and working_directory is not None else directory)
             / (
                 "image-"
                 f"{direction_id.lower()}"
@@ -3550,7 +3557,8 @@ class ComfyUIClient:
         )
 
         previous, reused = self._load_existing_candidate(
-            record_path, image_path, spec_sha256, reference_number, engine_id, direction_id, layer,
+            record_path, image_path, spec_sha256, reference_number, engine_id, direction_id,
+            layer, fresh_canvas,
         )
         if reused is not None:
             return reused
@@ -3559,6 +3567,7 @@ class ComfyUIClient:
         retrying_candidate = (
             retrying_rejected_candidate
             or retrying_failed_execution
+            or bool(layer and fresh_canvas and previous)
         )
 
         #
@@ -3751,7 +3760,8 @@ class ComfyUIClient:
                 generation_execution_number=generation_execution_number,
                 source_layer_id=layer.layer_id - 1 if layer.layer_id > 1 else None,
                 source_image_sha256=source_image_sha256,
-                source_image_path=str(source_image_path) if source_image_path else None,
+                source_image_path=None if working_directory is not None else (
+                    str(source_image_path) if source_image_path else None),
                 uploaded_input_filename=template_image,
                 chain_seed_before=chain_seed_before,
                 chain_seed_after=seed,
@@ -3828,7 +3838,7 @@ class ComfyUIClient:
         validation, raw_validation, palette_normalized, raw_palette_error = (
             self._validate_downloaded_candidate(
                 record, retrying_candidate, image_path, candidate_path, descriptor,
-                (primary_colour, secondary_colour), layer,
+                (primary_colour, secondary_colour), layer, record_path, directory,
             )
         )
 
@@ -3840,15 +3850,14 @@ class ComfyUIClient:
             palette_normalized=palette_normalized,
             raw_palette_error=raw_palette_error if palette_normalized else None,
             outcome_category="PASS",
-            raw_image_path=str(image_path.with_suffix(".raw.png")) if palette_normalized else None,
+            raw_image_path=(str(image_path.with_suffix(".raw.png"))
+                            if palette_normalized and layer is None else None),
             status=(
                 "complete"
             ),
             error=None,
             rejection_reason=None,
-            output_path=(
-                str(image_path)
-            ),
+            output_path=str(image_path) if layer is None else None,
             remote_image=(
                 descriptor
             ),
@@ -3896,6 +3905,7 @@ class ComfyUIClient:
         return {
             **record,
             "reused": False,
+            **({"working_image_path": str(image_path)} if layer else {}),
         }
 
 

@@ -51,6 +51,7 @@ from app.services.sampling_profiles import SamplingProfile, select_sampling_prof
 from app.services.reproducibility import build_reproducibility_manifest
 from app.services.prompt_compiler import failure_category as classify_failure
 from app.services.candidate_spec import build_candidate_spec
+from app.services.layer_plan import LayerSpec, validation_design
 from app.services.template_conditioning import (
     persisted_conditioning_spec, verify_conditioning_artifacts,
 )
@@ -2242,6 +2243,37 @@ class ComfyUIClient:
                 f"(HTTP {code or 'unavailable'})."
             ) from error
 
+    async def upload_accepted_layer(self, path: Path, expected_sha256: str,
+                                    engine_id: str) -> str:
+        """Upload verified canonical pixels into ComfyUI's input storage."""
+        data = path.read_bytes()
+        if hashlib.sha256(data).hexdigest() != expected_sha256:
+            raise ComfyUIError("Accepted layer SHA-256 mismatch")
+        if not data.startswith(b"\x89PNG\r\n\x1a\n"):
+            raise ComfyUIError("Accepted layer is not PNG")
+        try:
+            with Image.open(io.BytesIO(data)) as image:
+                image.verify()
+            with Image.open(io.BytesIO(data)) as image:
+                if image.size != _workflow_dimensions(engine_id):
+                    raise ComfyUIError("Accepted layer dimensions changed")
+        except OSError as error:
+            raise ComfyUIError("Accepted layer PNG is corrupt") from error
+        filename = f"programme-studio-{expected_sha256[:32]}.png"
+        response = await self.request(
+            "POST", "/upload/image", files={"image": (filename, data, "image/png")},
+            data={"type": "input", "overwrite": "true"},
+        )
+        try:
+            payload = response.json()
+        except ValueError as error:
+            raise ComfyUIError("ComfyUI returned an invalid upload response") from error
+        returned = payload.get("name") if isinstance(payload, dict) else None
+        if (returned != filename
+                or payload.get("subfolder") or payload.get("type") not in {None, "input"}):
+            raise ComfyUIError("ComfyUI returned an unsafe input filename")
+        return returned
+
     async def health(
         self,
     ) -> dict:
@@ -2728,7 +2760,7 @@ class ComfyUIClient:
 
         return prompt_id
 
-    def _validate_downloaded_candidate(self, record: dict, retrying_candidate: bool, image_path: Path, candidate_path: Path, descriptor: dict, palette: tuple[str | None, str | None]) -> tuple[dict, dict | None, bool, str | None]:
+    def _validate_downloaded_candidate(self, record: dict, retrying_candidate: bool, image_path: Path, candidate_path: Path, descriptor: dict, palette: tuple[str | None, str | None], layer: LayerSpec | None = None) -> tuple[dict, dict | None, bool, str | None]:
         reference_number = record["reference_number"]
         engine_id = record["engine_id"]
         direction_id = record["direction_id"]
@@ -2786,7 +2818,8 @@ class ComfyUIClient:
             try:
                 with Image.open(candidate_path) as decoded:
                     decoded.verify()
-                adherence_result = assess_subject_adherence(candidate_path, visual_design)
+                adherence_result = assess_subject_adherence(
+                    candidate_path, validation_design(visual_design, layer) if layer else visual_design)
             except (OSError, ValueError):
                 pass  # Structural validation below owns corrupt-image rejection.
             if adherence_result:
@@ -2887,6 +2920,8 @@ class ComfyUIClient:
                 )
 
                 palette_recovery_ready = bool(
+                    (layer is None or layer.layer_id == 4)
+                    and
                     palette_recovery_engine
                     and (
                         sdxl_recovery_ready
@@ -3169,7 +3204,7 @@ class ComfyUIClient:
 
         return descriptor, candidate_path
 
-    def _load_existing_candidate(self, record_path: Path, image_path: Path, spec_sha256: str | None, reference_number: str, engine_id: str, direction_id: str) -> tuple[dict | None, dict | None]:
+    def _load_existing_candidate(self, record_path: Path, image_path: Path, spec_sha256: str | None, reference_number: str, engine_id: str, direction_id: str, layer: LayerSpec | None = None) -> tuple[dict | None, dict | None]:
         previous = (
             json.loads(
                 record_path.read_text(
@@ -3213,7 +3248,8 @@ class ComfyUIClient:
                 spec = build_candidate_spec(load_prompts_document(reference_number), engine_id, direction_id)
                 design = {**spec.visual_design, "semantic_provenance": spec.semantic_contract.get("semantic_provenance", {}),
                           "layout_guidance": spec.layout_guidance}
-                subject = assess_subject_adherence(image_path, design)
+                subject = assess_subject_adherence(
+                    image_path, validation_design(design, layer) if layer else design)
                 previous_hard_failure = hard_fidelity_failure(previous.get("subject_adherence"))
                 if subject.get("decision") != "unavailable":
                     _record_brief_fidelity(previous, subject)
@@ -3341,6 +3377,15 @@ class ComfyUIClient:
                     "quality_evaluation": previous.get("quality_evaluation"),
                     "validator_availability": previous.get("validator_availability"),
                     "reproducibility_manifest": previous.get("reproducibility_manifest"),
+                    "layer_id": previous.get("layer_id"),
+                    "layer_name": previous.get("layer_name"),
+                    "generation_execution_number": previous.get("generation_execution_number"),
+                    "source_layer_id": previous.get("source_layer_id"),
+                    "source_image_sha256": previous.get("source_image_sha256"),
+                    "chain_seed_before": previous.get("chain_seed_before"),
+                    "chain_seed_after": previous.get("chain_seed_after"),
+                    "denoise": previous.get("denoise"),
+                    "generated_output_sha256": previous.get("generated_output_sha256"),
                 }
             )
 
@@ -3385,6 +3430,15 @@ class ComfyUIClient:
                     "outcome_category": previous.get("outcome_category"),
                     "template_conditioning": previous.get("template_conditioning"),
                     "template_adherence": previous.get("template_adherence"),
+                    "layer_id": previous.get("layer_id"),
+                    "layer_name": previous.get("layer_name"),
+                    "generation_execution_number": previous.get("generation_execution_number"),
+                    "source_layer_id": previous.get("source_layer_id"),
+                    "source_image_sha256": previous.get("source_image_sha256"),
+                    "chain_seed_before": previous.get("chain_seed_before"),
+                    "chain_seed_after": previous.get("chain_seed_after"),
+                    "denoise": previous.get("denoise"),
+                    "generated_output_sha256": previous.get("generated_output_sha256"),
                 }
             )
 
@@ -3441,6 +3495,11 @@ class ComfyUIClient:
         failure_category: str | None = None,
         sampling_profile: SamplingProfile | None = None,
         seed_override: int | None = None,
+        layer: LayerSpec | None = None,
+        source_image_path: Path | None = None,
+        source_image_sha256: str | None = None,
+        generation_execution_number: int | None = None,
+        chain_seed_before: int | None = None,
     ) -> dict:
         workflow_name(
             engine_id
@@ -3471,11 +3530,13 @@ class ComfyUIClient:
             exist_ok=True,
         )
 
+        layer_suffix = f".layer-{layer.layer_id}" if layer and layer.layer_id < 4 else ""
         record_path = (
             directory
             / (
                 "image-"
                 f"{direction_id.lower()}"
+                f"{layer_suffix}"
                 ".json"
             )
         )
@@ -3485,12 +3546,13 @@ class ComfyUIClient:
             / (
                 "image-"
                 f"{direction_id.lower()}"
+                f"{layer_suffix}"
                 ".png"
             )
         )
 
         previous, reused = self._load_existing_candidate(
-            record_path, image_path, spec_sha256, reference_number, engine_id, direction_id,
+            record_path, image_path, spec_sha256, reference_number, engine_id, direction_id, layer,
         )
         if reused is not None:
             return reused
@@ -3549,10 +3611,17 @@ class ComfyUIClient:
 
         resume_frozen = bool(previous and previous.get("status") in {"prepared", "submitted"}
                              and not retrying_candidate and previous.get("workflow"))
-        if resume_frozen:
+        if resume_frozen and layer is None:
             if any(node.get("class_type") in {"LoadImage", "VAEEncode", "SetLatentNoiseMask"}
                    for node in previous["workflow"].values()):
                 raise ComfyUIError("Legacy conditioned attempt cannot resume in native generation mode")
+
+        template_image = None
+        if layer and layer.layer_id > 1:
+            if source_image_path is None or source_image_sha256 is None:
+                raise ComfyUIError("Progressive layer requires an accepted source")
+            template_image = await self.upload_accepted_layer(
+                source_image_path, source_image_sha256, engine_id)
 
         workflow = previous["workflow"] if resume_frozen else (
             build_workflow(
@@ -3568,6 +3637,8 @@ class ComfyUIClient:
                 ),
                 compiled_prompt=compiled_prompt,
                 sampling_profile=selected_profile,
+                template_image=template_image,
+                denoise=layer.denoise if layer else None,
             )
         )
 
@@ -3673,6 +3744,20 @@ class ComfyUIClient:
             "TEMPLATE_PATH": None,
             "template_conditioning": {"enabled": False, "masked_denoising_enabled": False},
         }
+        if layer:
+            record.update(
+                generation_mode="progressive_text_to_image" if layer.layer_id == 1 else "progressive_img2img",
+                GENERATION_MODE="progressive_text_to_image" if layer.layer_id == 1 else "progressive_img2img",
+                layer_id=layer.layer_id, layer_name=layer.name,
+                active_dimensions=list(layer.active_dimensions), denoise=layer.denoise,
+                generation_execution_number=generation_execution_number,
+                source_layer_id=layer.layer_id - 1 if layer.layer_id > 1 else None,
+                source_image_sha256=source_image_sha256,
+                source_image_path=str(source_image_path) if source_image_path else None,
+                uploaded_input_filename=template_image,
+                chain_seed_before=chain_seed_before,
+                chain_seed_after=seed,
+            )
         record.update(_record_prompt_metadata(
             engine_id, actual_positive_prompt, actual_negative_prompt,
             compiled_prompt, retry_stage, failure_category,
@@ -3740,11 +3825,12 @@ class ComfyUIClient:
         descriptor, candidate_path = await self._download_candidate(
             history, workflow, record, record_path, image_path,
         )
+        record["generated_output_sha256"] = hashlib.sha256(candidate_path.read_bytes()).hexdigest()
 
         validation, raw_validation, palette_normalized, raw_palette_error = (
             self._validate_downloaded_candidate(
                 record, retrying_candidate, image_path, candidate_path, descriptor,
-                (primary_colour, secondary_colour),
+                (primary_colour, secondary_colour), layer,
             )
         )
 

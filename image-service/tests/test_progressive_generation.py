@@ -1,0 +1,411 @@
+"""Progressive chain invariants without running a diffusion model."""
+
+import asyncio
+import hashlib
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+from PIL import Image
+
+from app.config.settings import settings
+from app.services.candidate_spec import build_candidate_spec
+from app.services.comfyui_client import ComfyUIClient, ComfyUIError, build_workflow, write_json
+from app.services.image_execution import _attempt_progressive_output
+from app.services.layer_plan import build_layer_plan, validation_design
+from app.services.prompt_compiler import compile_layer_prompt
+from tests.test_candidate_spec_compiler import CASES, document_for
+from tests.test_candidate_retry_integration import document
+
+
+class FakeClient:
+    def __init__(self, directory, fail_layer=None, fail_times=0, stop_layer=None):
+        self.directory = directory
+        self.fail_layer = fail_layer
+        self.fail_times = fail_times
+        self.stop_layer = stop_layer
+        self.calls = []
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_args):
+        return None
+
+    async def generate_image(self, reference, engine, direction, _positive, _negative, **kwargs):
+        layer = kwargs["layer"]
+        source = kwargs["source_image_path"]
+        self.calls.append({"layer": layer.layer_id, "source": source,
+                           "seed": kwargs["seed_override"], "denoise": layer.denoise})
+        if layer.layer_id == self.stop_layer:
+            raise ComfyUIError("Transport not ready")
+        suffix = f".layer-{layer.layer_id}" if layer.layer_id < 4 else ""
+        stem = f"image-{direction.lower()}{suffix}"
+        record_path = self.directory / f"{stem}.json"
+        prior = json.loads(record_path.read_text()) if record_path.is_file() else {}
+        attempt = prior.get("attempt_count", 0) + 1
+        if layer.layer_id == self.fail_layer and self.fail_times:
+            self.fail_times -= 1
+            rejected = self.directory / f"{stem}.attempt-{attempt:02d}.rejected.png"
+            Image.new("RGB", (16, 24), "red").save(rejected)
+            write_json(record_path, {"status": "rejected", "attempt_count": attempt,
+                                     "seed": kwargs["seed_override"], "layer_id": layer.layer_id,
+                                     "generated_output_sha256": hashlib.sha256(rejected.read_bytes()).hexdigest(),
+                                     "rejection_reason": "MOTIF_DRIFT: missing motif"})
+            raise ComfyUIError("MOTIF_DRIFT: missing motif")
+        image_path = self.directory / f"{stem}.png"
+        Image.new("RGB", (16, 24), (layer.layer_id * 40, 80, 100)).save(image_path)
+        sha = hashlib.sha256(image_path.read_bytes()).hexdigest()
+        record = {"status": "complete", "reference_number": reference,
+                  "engine_id": engine, "direction_id": direction, "layer_id": layer.layer_id,
+                  "candidate_spec_sha256": kwargs["spec_sha256"], "sha256": sha,
+                  "generation_execution_number": kwargs["generation_execution_number"],
+                  "seed": kwargs["seed_override"], "attempt_count": attempt,
+                  "output_path": str(image_path), "prompt_id": f"prompt-{len(self.calls)}",
+                  "workflow_sha256": "workflow", "reused": False}
+        write_json(record_path, record)
+        return record
+
+
+class ProgressiveGenerationTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.engine = settings.engine_2_id
+        self.direction = "B"
+        self.directory = self.root / "ABCDEF-123456" / "backgrounds" / self.engine
+        self.directory.mkdir(parents=True)
+        self.output = SimpleNamespace(engine_id=self.engine, direction_id=self.direction,
+                                      seed=None, prompt_id=None, workflow_sha256=None)
+
+    def run_chain(self, client):
+        with patch.object(settings, "programme_data_path", self.root), \
+             patch("app.services.image_execution.ComfyUIClient", return_value=client), \
+             patch("app.services.image_execution._workflow_dimensions", return_value=(16, 24)), \
+             patch("app.services.image_execution.update_output"):
+            return asyncio.run(_attempt_progressive_output(
+                state=SimpleNamespace(), document=document(), output=self.output,
+                reference_number="ABCDEF-123456"))
+
+    def test_four_layers_use_accepted_pixels_and_one_continuity_seed(self):
+        client = FakeClient(self.directory)
+        self.assertEqual(self.run_chain(client), (True, 1))
+        self.assertEqual([call["layer"] for call in client.calls], [1, 2, 3, 4])
+        self.assertEqual([call["denoise"] for call in client.calls], [None, .55, .40, .25])
+        self.assertEqual(len({call["seed"] for call in client.calls}), 1)
+        for index in range(1, 4):
+            self.assertEqual(client.calls[index]["source"],
+                             self.directory / f"image-b.layer-{index}.png")
+        self.assertTrue((self.directory / "image-b.png").is_file())
+        chain = json.loads((self.directory / "image-b.progressive.json").read_text())
+        self.assertEqual(chain["generation_execution_count"], 4)
+        self.assertEqual(chain["last_accepted_layer_id"], 4)
+
+    def test_rejected_layer_retries_from_prior_accepted_layer_with_fresh_seed(self):
+        client = FakeClient(self.directory, fail_layer=3, fail_times=1)
+        self.assertEqual(self.run_chain(client), (True, 1))
+        self.assertEqual([call["layer"] for call in client.calls], [1, 2, 3, 3, 4])
+        self.assertEqual(client.calls[2]["source"], client.calls[3]["source"])
+        self.assertEqual(client.calls[2]["source"], self.directory / "image-b.layer-2.png")
+        self.assertNotEqual(client.calls[2]["seed"], client.calls[3]["seed"])
+        self.assertEqual(client.calls[3]["seed"], client.calls[4]["seed"])
+
+    def test_retry_seed_replaces_chain_seed_and_rejected_pixels_never_propagate(self):
+        client = FakeClient(self.directory, fail_layer=2, fail_times=1)
+        with patch("app.services.image_execution.secrets.randbits", side_effect=[100, 987]):
+            self.assertEqual(self.run_chain(client), (True, 1))
+        self.assertEqual([call["seed"] for call in client.calls], [100, 100, 987, 987, 987])
+        self.assertEqual([call["layer"] for call in client.calls], [1, 2, 2, 3, 4])
+        accepted = self.directory / "image-b.layer-2.png"
+        rejected = self.directory / "image-b.layer-2.attempt-01.rejected.png"
+        self.assertEqual(client.calls[3]["source"], accepted)
+        self.assertNotEqual(hashlib.sha256(accepted.read_bytes()).hexdigest(),
+                            hashlib.sha256(rejected.read_bytes()).hexdigest())
+        chain = json.loads((self.directory / "image-b.progressive.json").read_text())
+        self.assertEqual(chain["generation_execution_count"], 5)
+        self.assertEqual(chain["chain_seed"], 987)
+
+    def test_source_chain_uses_same_engine_for_all_three_renderers(self):
+        for engine in (settings.engine_1_id, settings.engine_2_id, settings.engine_3_id):
+            with self.subTest(engine=engine):
+                self.engine = engine
+                self.output.engine_id = engine
+                self.directory = self.root / "ABCDEF-123456" / "backgrounds" / engine
+                self.directory.mkdir(parents=True, exist_ok=True)
+                client = FakeClient(self.directory)
+                self.assertEqual(self.run_chain(client), (True, 1))
+                self.assertIsNone(client.calls[0]["source"])
+                for layer_id in (2, 3, 4):
+                    source = client.calls[layer_id - 1]["source"]
+                    self.assertEqual(source, self.directory / f"image-b.layer-{layer_id - 1}.png")
+                    previous = json.loads((self.directory / f"image-b.layer-{layer_id - 1}.json").read_text())
+                    self.assertEqual(hashlib.sha256(source.read_bytes()).hexdigest(), previous["sha256"])
+
+    def test_budget_never_submits_execution_ten(self):
+        client = FakeClient(self.directory, fail_layer=2, fail_times=20)
+        self.assertEqual(self.run_chain(client), (False, 0))
+        self.assertEqual(len(client.calls), 9)
+        self.assertEqual(json.loads((self.directory / "image-b.progressive.json").read_text())[
+            "generation_execution_count"], 9)
+        self.assertFalse((self.directory / "image-b.png").exists())
+
+    def test_restart_resumes_from_verified_accepted_layer(self):
+        first = FakeClient(self.directory, stop_layer=3)
+        with self.assertRaises(ComfyUIError):
+            self.run_chain(first)
+        self.assertEqual([call["layer"] for call in first.calls], [1, 2, 3])
+        resumed = FakeClient(self.directory)
+        self.assertEqual(self.run_chain(resumed), (True, 1))
+        self.assertEqual([call["layer"] for call in resumed.calls], [3, 4])
+        self.assertEqual(resumed.calls[0]["source"], self.directory / "image-b.layer-2.png")
+
+    def test_corrupt_accepted_source_cannot_continue(self):
+        first = FakeClient(self.directory, stop_layer=3)
+        with self.assertRaises(ComfyUIError):
+            self.run_chain(first)
+        (self.directory / "image-b.layer-2.png").write_bytes(b"corrupt")
+        resumed = FakeClient(self.directory)
+        with self.assertRaisesRegex(ComfyUIError, "SHA-256"):
+            self.run_chain(resumed)
+        self.assertEqual(resumed.calls, [])
+
+    def test_in_flight_layer_reuses_reserved_execution_after_restart(self):
+        first = FakeClient(self.directory, stop_layer=3)
+        with self.assertRaises(ComfyUIError):
+            self.run_chain(first)
+        chain_path = self.directory / "image-b.progressive.json"
+        chain = json.loads(chain_path.read_text())
+        self.assertEqual(chain["generation_execution_count"], 2)
+        chain["generation_execution_count"] = 3
+        chain["executions"].append({"number": 3, "layer_id": 3,
+                                    "seed": chain["chain_seed"], "status": "reserved"})
+        write_json(chain_path, chain)
+        write_json(self.directory / "image-b.layer-3.json", {
+            "status": "prepared", "generation_execution_number": 3,
+            "layer_id": 3, "seed": chain["chain_seed"], "attempt_count": 1,
+        })
+        resumed = FakeClient(self.directory)
+        self.assertEqual(self.run_chain(resumed), (True, 1))
+        self.assertEqual([call["layer"] for call in resumed.calls], [3, 4])
+        self.assertEqual(resumed.calls[0]["seed"], chain["chain_seed"])
+        self.assertEqual(json.loads(chain_path.read_text())["generation_execution_count"], 4)
+
+    def test_plan_and_prompts_activate_future_dimensions_cumulatively(self):
+        source = document()
+        source["brief"].update(audience_context="families", lighting_language="warm diffuse light",
+                               material_language="matte paper", texture_language="soft grain")
+        spec = build_candidate_spec(source, self.engine, self.direction)
+        layers = build_layer_plan(spec).layers
+        self.assertEqual(len(layers), 4)
+        self.assertEqual(build_layer_plan(spec), build_layer_plan(spec))
+        self.assertEqual(build_layer_plan(spec).candidate_spec_sha256, spec.spec_sha256)
+        self.assertTrue(all(set(previous.active_dimensions) <= set(current.active_dimensions)
+                            for previous, current in zip(layers, layers[1:])))
+        first = compile_layer_prompt(spec, layers[0], 1)
+        second = compile_layer_prompt(spec, layers[1], 1)
+        third = compile_layer_prompt(spec, layers[2], 1)
+        self.assertNotIn("Motif:", first.positive)
+        self.assertIn("Motif:", second.positive)
+        self.assertIn("Atmosphere:", third.positive)
+        self.assertIn("Audience:", third.positive)
+        self.assertIn("Lighting:", third.positive)
+        self.assertIn("Materials:", third.positive)
+        self.assertIn("Texture:", third.positive)
+        self.assertIn("Palette:", first.positive)
+        self.assertIn("Palette:", second.positive)
+        self.assertEqual(second.positive.count("Palette:"), 1)
+        self.assertLessEqual(len(first.clip_g.split()), 60)
+        self.assertLessEqual(len(second.clip_g.split()), 60)
+        projected = validation_design(spec.visual_design, layers[0])
+        self.assertFalse(projected["visual_semantics"]["motif_descriptors"])
+        self.assertEqual(projected["characters_prohibited"], spec.visual_design["characters_prohibited"])
+        second_design = validation_design(spec.visual_design, layers[1])
+        self.assertFalse(second_design["visual_semantics"]["atmosphere_descriptors"])
+        self.assertEqual(second_design["visual_semantics"]["motif_descriptors"],
+                         spec.visual_design["visual_semantics"]["motif_descriptors"])
+        third_design = validation_design(spec.visual_design, layers[2])
+        self.assertEqual(third_design["visual_semantics"]["atmosphere_descriptors"],
+                         spec.visual_design["visual_semantics"]["atmosphere_descriptors"])
+
+    def test_native_engine_workflows_encode_previous_pixels_without_masks(self):
+        for engine in (settings.engine_1_id, settings.engine_2_id, settings.engine_3_id):
+            with self.subTest(engine=engine):
+                spec = build_candidate_spec(document(), engine, self.direction)
+                layers = build_layer_plan(spec).layers
+                for layer in layers:
+                    compiled = compile_layer_prompt(spec, layer, 1)
+                    workflow = build_workflow(engine, compiled.positive, compiled.negative,
+                                              123, "test/progressive", compiled_prompt=compiled,
+                                              template_image="verified-input.png" if layer.layer_id > 1 else None,
+                                              denoise=layer.denoise)
+                    self.assertEqual("90" in workflow, layer.layer_id > 1)
+                    self.assertEqual("91" in workflow, layer.layer_id > 1)
+                    self.assertNotIn("94", workflow)
+                    if layer.layer_id > 1:
+                        self.assertEqual(workflow["90"]["inputs"]["image"], "verified-input.png")
+                        if engine == settings.engine_1_id:
+                            self.assertEqual(workflow["92"]["inputs"]["denoise"], layer.denoise)
+                            self.assertEqual(workflow["11"]["inputs"]["latent_image"], ["91", 0])
+                        else:
+                            self.assertEqual(workflow["3"]["inputs"]["denoise"], layer.denoise)
+                            self.assertEqual(workflow["3"]["inputs"]["latent_image"], ["91", 0])
+                if engine == settings.engine_2_id:
+                    self.assertTrue(all(len(compile_layer_prompt(spec, layer, 1).clip_g.split()) <= 60
+                                        for layer in layers))
+                if engine == settings.engine_3_id:
+                    self.assertTrue(all(compile_layer_prompt(spec, layer, 1).t5 for layer in layers))
+                    self.assertTrue(all(len(compile_layer_prompt(spec, layer, 1).clip_g.split()) <= 75
+                                        for layer in layers))
+                    self.assertIn("Event context:", compile_layer_prompt(spec, layers[0], 1).clip_g)
+                    self.assertIn("Atmosphere:", compile_layer_prompt(spec, layers[2], 1).clip_g)
+
+    def test_long_retry_prompts_preserve_active_cues_within_encoder_budgets(self):
+        source = document()
+        source["brief"].update(
+            audience_context="multi generation families and professional guests with a broad age range",
+            lighting_language="warm diffuse volumetric lighting with gentle atmospheric perspective",
+            material_language="matte textured paper and brushed metal finishing",
+            texture_language="fine tactile grain with delicate layered detailing",
+        )
+        source["directions"][0]["direction"]["composition_strategy"] = (
+            "asymmetric layered skyline with sweeping diagonal movement and richly detailed foreground bands")
+        for engine, limit in ((settings.engine_2_id, 60), (settings.engine_3_id, 75)):
+            with self.subTest(engine=engine):
+                spec = build_candidate_spec(source, engine, self.direction)
+                layers = build_layer_plan(spec).layers
+                for layer in layers:
+                    compiled = compile_layer_prompt(spec, layer, 2, "MOTIF_DRIFT: missing motif")
+                    self.assertLessEqual(len(compiled.clip_g.split()), limit)
+                    self.assertIn("Palette:", compiled.clip_g)
+                    if layer.layer_id >= 2:
+                        self.assertIn("spiderweb", compiled.clip_g)
+
+    def test_reference_motif_remains_distinct_from_literal_source(self):
+        source = document_for(CASES[0])
+        source["brief"].update(
+            background_inspiration="Abstract black and yellow forms with small distributed bat-like motifs",
+            theme_reference_treatment="Angular comic forms and distributed bat-like abstract motifs",
+            visual_semantics={"motif_descriptors": ["small distributed bat-like abstract motifs"]},
+            grill_me_context={"reference_detected": True, "reference_name": "Night Guardian",
+                              "generation_constraints": ["No characters"]},
+        )
+        spec = build_candidate_spec(source, self.engine, self.direction)
+        layers = build_layer_plan(spec).layers
+        foundation = compile_layer_prompt(spec, layers[0], 1)
+        identity = compile_layer_prompt(spec, layers[1], 1)
+        self.assertNotIn("bat-like", foundation.clip_g.casefold())
+        self.assertIn("bat-like", identity.clip_g.casefold())
+        self.assertIn("literal night guardian depiction", identity.negative.casefold())
+        self.assertNotIn("literal bat depiction", identity.negative.casefold())
+
+    def test_upload_uses_verified_png_and_safe_remote_basename(self):
+        path = self.root / "accepted.png"
+        Image.new("RGB", (16, 24), "blue").save(path)
+        sha = hashlib.sha256(path.read_bytes()).hexdigest()
+        client = ComfyUIClient()
+
+        class Response:
+            def json(self):
+                return {"name": f"programme-studio-{sha[:32]}.png", "subfolder": "", "type": "input"}
+
+        async def request(method, endpoint, **kwargs):
+            self.assertEqual((method, endpoint), ("POST", "/upload/image"))
+            self.assertEqual(kwargs["files"]["image"][1], path.read_bytes())
+            self.assertEqual(kwargs["data"]["type"], "input")
+            return Response()
+
+        with patch.object(client, "request", side_effect=request), \
+             patch("app.services.comfyui_client._workflow_dimensions", return_value=(16, 24)):
+            remote = asyncio.run(client.upload_accepted_layer(path, sha, self.engine))
+        self.assertEqual(remote, f"programme-studio-{sha[:32]}.png")
+        with self.assertRaisesRegex(ComfyUIError, "SHA-256"):
+            asyncio.run(client.upload_accepted_layer(path, "0" * 64, self.engine))
+        asyncio.run(client.http.aclose())
+
+    def test_intermediate_palette_drift_is_rejected_without_recolouring(self):
+        spec = build_candidate_spec(document(), self.engine, self.direction)
+        layer = build_layer_plan(spec).layers[0]
+        candidate = self.directory / "image-b.download.part"
+        Image.new("RGB", (16, 24), "blue").save(candidate, format="PNG")
+        image_path = self.directory / "image-b.layer-1.png"
+        record = {"reference_number": "ABCDEF-123456", "engine_id": self.engine,
+                  "direction_id": self.direction, "attempt_count": 1}
+        error = ValueError("PALETTE_OFF: unrelated colour mass")
+        error.diagnostics = {"validation": {"decision": "rejected", "failure_category": "PALETTE_OFF"},
+                             "off_palette_ratio": .2}
+        with patch("app.services.comfyui_client.load_prompts_document", return_value=document()), \
+             patch("app.services.comfyui_client.compare_directions_metrics", return_value={"similarity": 0}), \
+             patch("app.services.comfyui_client.assess_subject_adherence", return_value=None), \
+             patch("app.services.comfyui_client.validate_background", side_effect=error), \
+             patch("app.services.comfyui_client._recoverable_palette_error", return_value=True), \
+             patch("app.services.comfyui_client._palette_recovery_source_is_eligible", return_value=True), \
+             patch("app.services.comfyui_client._palette_only_recovery") as recovery:
+            with self.assertRaises(ComfyUIError):
+                ComfyUIClient()._validate_downloaded_candidate(
+                    record, False, image_path, candidate, {}, ("royal blue", "red"), layer)
+        recovery.assert_not_called()
+        self.assertFalse(image_path.exists())
+        self.assertTrue((self.directory / "image-b.layer-1.attempt-01.rejected.png").exists())
+
+    def test_intermediate_hard_failures_never_create_accepted_source(self):
+        spec = build_candidate_spec(document(), self.engine, self.direction)
+        layer = build_layer_plan(spec).layers[1]
+        for category in ("HUMAN", "CHARACTER", "TEXT_OR_LOGO", "DENSE_SAFE_REGION"):
+            with self.subTest(category=category):
+                candidate = self.directory / "image-b.download.part"
+                Image.new("RGB", (16, 24), "blue").save(candidate, format="PNG")
+                image_path = self.directory / "image-b.layer-2.png"
+                record = {"reference_number": "ABCDEF-123456", "engine_id": self.engine,
+                          "direction_id": self.direction, "attempt_count": 1}
+                error = ValueError(f"{category}: hard failure")
+                error.diagnostics = {"validation": {"decision": "rejected", "failure_category": category}}
+                with patch("app.services.comfyui_client.load_prompts_document", return_value=document()), \
+                     patch("app.services.comfyui_client.compare_directions_metrics", return_value={"similarity": 0}), \
+                     patch("app.services.comfyui_client.assess_subject_adherence", return_value=None), \
+                     patch("app.services.comfyui_client.validate_background", side_effect=error):
+                    with self.assertRaises(ComfyUIError):
+                        ComfyUIClient()._validate_downloaded_candidate(
+                            record, False, image_path, candidate, {}, ("royal blue", "red"), layer)
+                self.assertFalse(image_path.exists())
+
+    def test_client_records_layer_workflow_and_remote_source_filename(self):
+        spec = build_candidate_spec(document(), self.engine, self.direction)
+        layer = build_layer_plan(spec).layers[1]
+        compiled = compile_layer_prompt(spec, layer, 1)
+        client = ComfyUIClient()
+        source = self.directory / "image-b.layer-1.png"
+
+        async def download(_history, _workflow, _record, _record_path, image_path):
+            candidate = image_path.with_suffix(".download.part")
+            Image.new("RGB", (16, 24), "blue").save(candidate, format="PNG")
+            return {"filename": "remote.png", "type": "output"}, candidate
+
+        def validate(_record, _retry, image_path, candidate, _descriptor, _palette, passed_layer):
+            self.assertEqual(passed_layer, layer)
+            candidate.replace(image_path)
+            return {"sha256": hashlib.sha256(image_path.read_bytes()).hexdigest()}, None, False, None
+
+        with patch.object(settings, "programme_data_path", self.root), \
+             patch("app.services.comfyui_client.load_prompts_document", return_value=document()), \
+             patch.object(client, "upload_accepted_layer", new=AsyncMock(return_value="verified-input.png")), \
+             patch.object(client, "_submit_candidate", new=AsyncMock(return_value="prompt-1")), \
+             patch.object(client, "_wait_for_generation", new=AsyncMock(return_value={})), \
+             patch.object(client, "_download_candidate", side_effect=download), \
+             patch.object(client, "_validate_downloaded_candidate", side_effect=validate):
+            result = asyncio.run(client.generate_image(
+                "ABCDEF-123456", self.engine, self.direction,
+                compiled.positive, compiled.negative, compiled_prompt=compiled,
+                spec_sha256=spec.spec_sha256, layer=layer,
+                source_image_path=source, source_image_sha256="a" * 64,
+                generation_execution_number=2, chain_seed_before=123, seed_override=123))
+        self.assertEqual(result["workflow"]["90"]["inputs"]["image"], "verified-input.png")
+        self.assertEqual(result["workflow"]["3"]["inputs"]["denoise"], .55)
+        self.assertEqual(result["generation_execution_number"], 2)
+        self.assertEqual(result["source_image_sha256"], "a" * 64)
+        self.assertTrue((self.directory / "image-b.layer-2.png").is_file())
+        self.assertFalse((self.directory / "image-b.png").exists())
+        asyncio.run(client.http.aclose())

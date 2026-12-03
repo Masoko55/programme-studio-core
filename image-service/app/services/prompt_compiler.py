@@ -12,6 +12,7 @@ from app.services.background_policy import (COLOUR_ALIASES, COLOUR_FAMILIES, NAM
                                             palette_negative_contract,
                                             palette_relationship_policy)
 from app.services.engine_capabilities import engine_capabilities
+from app.services.layer_plan import LayerSpec
 
 
 @dataclass(frozen=True, slots=True)
@@ -1010,6 +1011,165 @@ def compile_candidate_prompt(spec: CandidateSpec, attempt: int, reason: str = ""
         truncated=truncated,
     )
     return _concise_runtime_prompt(result, spec, attempt, reason, failure_history) if concise else result
+
+
+def compile_layer_prompt(spec: CandidateSpec, layer: LayerSpec, attempt: int,
+                         reason: str = "", *, failure_history=None) -> CompiledPrompt:
+    """Compile active requirements once for each engine's native channels."""
+    compiled = compile_candidate_prompt(spec, attempt, reason, concise=True,
+                                        failure_history=failure_history)
+    if layer.layer_id == 4:
+        integration = ("Preserve established subject, composition, palette and motif topology; "
+                       "integrate hierarchy and finish without new subjects, text or colours.")
+        positive = _join_sections(compiled.positive, integration)
+        t5 = (_join_sections(compiled.t5, integration)
+              if compiled.t5 and len(_join_sections(compiled.t5, integration).split()) <= 256
+              else compiled.t5)
+        clip_g = compiled.clip_g
+        clip_l = compiled.clip_l
+        short_integration = "Preserve established visual structure; integrate finish without new content."
+        clip_g_limit = 60 if spec.engine_id == "sdxl-1-0" else 75
+        if clip_g and len(_join_sections(clip_g, short_integration).split()) <= clip_g_limit:
+            clip_g = _join_sections(clip_g, short_integration)
+        elif clip_l:
+            clip_l = _join_sections(clip_l, short_integration)
+        return replace(compiled, positive=positive, clip_l=clip_l, clip_g=clip_g, t5=t5)
+
+    design = spec.visual_design
+    subject = _subject(spec)
+    palette = _concise_palette_relationship(spec).rstrip(". ")
+    foundation = (
+        f"Visual subject: {_first_words(subject, 15)}.",
+        f"Palette: {palette}.",
+        f"Composition: {_first_words(design['composition_strategy'], 12)}.",
+        f"Focal: {_first_words(design['focal_strategy'], 9)}.",
+        f"Depth: {_first_words(design['depth_strategy'], 9)}.",
+        f"Perimeter: {_first_words(design['border_or_perimeter_strategy'], 9)}.",
+        f"Quiet areas: {_first_words(design['title_safe_region_strategy'], 9)}; "
+        f"{_first_words(design['programme_safe_region_strategy'], 9)}.",
+        f"Event context: {_first_words(_event_context(spec), 8)}." if _event_context(spec) else "",
+    )
+    identity = ()
+    if "motif" in layer.active_dimensions:
+        motif = _direction_motif(spec)
+        treatment = design["theme_reference_treatment"]
+        if spec.engine_id in {"sdxl-1-0", "sd-3-5-medium"}:
+            treatment = _sdxl_visual_treatment(treatment, motif, 10)
+        if treatment.casefold().strip(". ") == motif.casefold().strip(". "):
+            treatment = ""
+        identity = (
+            f"Motif: {_first_words(motif, 14)}." if motif else "",
+            _motif_structure(spec),
+            f"Treatment: {_first_words(treatment, 16)}." if treatment else "",
+            f"Anchors: {_first_words(', '.join(design['visual_anchors']), 14)}."
+            if design['visual_anchors'] else "",
+            _motif_policy_instruction(spec),
+        )
+    finish = ()
+    if "atmosphere" in layer.active_dimensions:
+        finish = (
+            f"Atmosphere: {_first_words(', '.join(design['visual_semantics']['atmosphere_descriptors']), 10)}."
+            if design['visual_semantics']['atmosphere_descriptors'] else "",
+            f"Audience: {_first_words(_audience_context(spec), 10)}." if _audience_context(spec) else "",
+            f"Lighting: {_first_words(design['lighting_language'], 9)}." if design['lighting_language'] else "",
+            f"Materials: {_first_words(design['material_language'], 9)}." if design['material_language'] else "",
+            f"Texture: {_first_words(design['texture_language'], 9)}." if design['texture_language'] else "",
+        )
+    global_safety = ("Background artwork with calm text-safe space; no readable text, logos, "
+                     "people, characters or unsupported literal source objects.")
+    if design.get("environment_prohibited"):
+        global_safety += " Do not invent a new environment."
+    if design.get("characters_prohibited"):
+        global_safety += " No depicted humanoid or costumed figure."
+    correction = (f"Correction: {_first_words(_runtime_correction(runtime_retry_category(reason), compiled.retry_stage), 18)}."
+                  if attempt > 1 else "")
+    sections = (*foundation, *identity, *finish, correction)
+    positive = _background_only(_join_sections(*sections, global_safety), spec)
+    def layer_coverage(channels: dict[str, str]) -> dict[str, list[str]]:
+        labels = {"subject": "subject", "event_context": "event", "palette": "palette",
+                  "palette_relationship": "palette", "composition": "composition",
+                  "focal": "focal", "depth": "depth", "perimeter": "perimeter",
+                  "safe_regions": "quiet", "motif": "motif", "treatment": "treatment",
+                  "visual_anchors": "anchors", "atmosphere": "atmosphere", "audience": "audience",
+                  "materials": "materials", "lighting": "lighting"}
+        return {dimension: [name for name, value in channels.items()
+                            if label in (value or "").casefold()]
+                for dimension, label in labels.items() if dimension in layer.active_dimensions}
+    if spec.engine_id == "flux-2":
+        positive = _join_sections(positive, _affirmative_palette(spec))
+        return replace(compiled, positive=positive, clip_l=None, clip_g=None, t5=None,
+                       conditioning_coverage=layer_coverage({"positive": positive}))
+    clip_l = _join_sections(foundation[0], foundation[1], foundation[7],
+                           identity[0] if identity else "",
+                           finish[1] if finish else "")
+    if spec.engine_id == "sdxl-1-0":
+        clip_g = _join_sections(foundation[0], foundation[1], foundation[2],
+                                foundation[7],
+                                identity[0] if identity else "",
+                                identity[2] if identity else "",
+                                finish[0] if finish else "", correction,
+                                "Quiet areas for text; no people or logos.", global_safety)
+        if len(clip_g.split()) > 60:
+            clip_g = _join_sections(
+                f"Visual subject: {_first_words(subject, 7)}.",
+                f"Palette: {_first_words(palette, 22)}.",
+                f"Composition: {_first_words(design['composition_strategy'], 5)}.",
+                f"Motif: {_first_words(_direction_motif(spec), 6)}." if identity else "",
+                f"Treatment: {_first_words(treatment, 5)}." if identity and treatment else "",
+                f"Atmosphere: {_first_words(', '.join(design['visual_semantics']['atmosphere_descriptors']), 4)}."
+                if finish and design['visual_semantics']['atmosphere_descriptors'] else "",
+                f"Correction: {_first_words(correction.removeprefix('Correction: '), 5)}."
+                if correction else "",
+                "Quiet text areas; no people or logos.")
+        if len(clip_g.split()) > 60:
+            clip_g = _join_sections(
+                f"Subject: {_first_words(subject, 5)}.",
+                f"Palette: {_first_words(palette, 18)}.",
+                f"Composition: {_first_words(design['composition_strategy'], 4)}.",
+                f"Motif: {_first_words(_direction_motif(spec), 4)}." if identity else "",
+                f"Treatment: {_first_words(treatment, 4)}." if identity and treatment else "",
+                f"Atmosphere: {_first_words(', '.join(design['visual_semantics']['atmosphere_descriptors']), 3)}."
+                if finish and design['visual_semantics']['atmosphere_descriptors'] else "",
+                "Quiet text areas; no people or logos.")
+        return replace(compiled, positive=positive, clip_l=clip_l, clip_g=clip_g,
+                       t5=None, truncated=len(clip_g.split()) > 60,
+                       conditioning_coverage=layer_coverage({"positive": positive,
+                                                            "clip_l": clip_l, "clip_g": clip_g}))
+    clip_g = _join_sections(foundation[0], foundation[1], foundation[2], foundation[3],
+                            foundation[7], finish[1] if finish else "",
+                            identity[0] if identity else "", identity[2] if identity else "",
+                            finish[0] if finish else "", correction, global_safety)
+    if spec.engine_id == "sd-3-5-medium" and len(clip_g.split()) > 75:
+        clip_g = _join_sections(
+            f"Subject: {_first_words(subject, 8)}.",
+            f"Palette: {_first_words(palette, 18)}.",
+            f"Event context: {_first_words(_event_context(spec), 5)}." if _event_context(spec) else "",
+            f"Audience: {_first_words(_audience_context(spec), 5)}." if finish and _audience_context(spec) else "",
+            f"Composition: {_first_words(design['composition_strategy'], 5)}.",
+            f"Motif: {_first_words(_direction_motif(spec), 8)}." if identity else "",
+            f"Treatment: {_first_words(treatment, 8)}." if identity and treatment else "",
+            f"Atmosphere: {_first_words(', '.join(design['visual_semantics']['atmosphere_descriptors']), 5)}."
+            if finish and design['visual_semantics']['atmosphere_descriptors'] else "",
+            f"Correction: {_first_words(correction.removeprefix('Correction: '), 6)}."
+            if correction else "",
+            "Quiet text areas; no people or logos.")
+    if spec.engine_id == "sd-3-5-medium" and len(clip_g.split()) > 75:
+        clip_g = _join_sections(
+            f"Subject: {_first_words(subject, 6)}.",
+            f"Palette: {_first_words(palette, 15)}.",
+            f"Event: {_first_words(_event_context(spec), 4)}." if _event_context(spec) else "",
+            f"Audience: {_first_words(_audience_context(spec), 4)}." if finish and _audience_context(spec) else "",
+            f"Composition: {_first_words(design['composition_strategy'], 4)}.",
+            f"Motif: {_first_words(_direction_motif(spec), 6)}." if identity else "",
+            f"Treatment: {_first_words(treatment, 6)}." if identity and treatment else "",
+            f"Atmosphere: {_first_words(', '.join(design['visual_semantics']['atmosphere_descriptors']), 4)}."
+            if finish and design['visual_semantics']['atmosphere_descriptors'] else "",
+            f"Fix: {_first_words(correction.removeprefix('Correction: '), 4)}." if correction else "",
+            "Quiet text areas; no people or logos.")
+    t5 = _join_sections(*sections, global_safety)
+    return replace(compiled, positive=positive, clip_l=clip_l, clip_g=clip_g, t5=t5,
+                   conditioning_coverage=layer_coverage({"positive": positive,
+                                                        "clip_l": clip_l, "clip_g": clip_g, "t5": t5}))
 
 
 def runtime_retry_category(reason: str) -> str:

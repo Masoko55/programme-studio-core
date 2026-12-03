@@ -26,9 +26,13 @@ from app.engines.registry import (
 from app.services.comfyui_client import (
     ComfyUIClient,
     ComfyUIError,
+    CandidateInvariantError,
+    SubmissionRejected,
+    SubmissionUncertain,
     _workflow_dimensions,
     write_json,
 )
+from app.services.atomic import write_bytes
 
 from app.services.execution_plan import (
     build_execution_plan,
@@ -57,6 +61,10 @@ from app.services.layer_plan import build_layer_plan
 logger = logging.getLogger(
     "uvicorn.error"
 )
+
+
+class ProgressiveInterruption(ComfyUIError):
+    """A valid progressive chain can be revisited after infrastructure recovers."""
 
 
 # ============================================================
@@ -2413,24 +2421,24 @@ def _verified_layer_source(directory: Path, direction_id: str, layer_id: int,
     path = _layer_record_path(directory, direction_id, layer_id).with_suffix(".png")
     record_path = _layer_record_path(directory, direction_id, layer_id)
     if not record_path.is_file() or not path.is_file():
-        raise ComfyUIError("Accepted progressive source is missing")
+        raise CandidateInvariantError("Accepted progressive source is missing")
     record = json.loads(record_path.read_text(encoding="utf-8"))
     if (record.get("status") != "complete" or record.get("layer_id") != layer_id
             or record.get("candidate_spec_sha256") != spec_sha256
             or record.get("engine_id") != engine_id or record.get("direction_id") != direction_id
             or record.get("sha256") != expected_sha256):
-        raise ComfyUIError("Accepted progressive source identity changed")
+        raise CandidateInvariantError("Accepted progressive source identity changed")
     data = path.read_bytes()
     if hashlib.sha256(data).hexdigest() != expected_sha256:
-        raise ComfyUIError("Accepted progressive source SHA-256 mismatch")
+        raise CandidateInvariantError("Accepted progressive source SHA-256 mismatch")
     try:
         with Image.open(path) as image:
             image.verify()
         with Image.open(path) as image:
             if image.size != _workflow_dimensions(engine_id):
-                raise ComfyUIError("Accepted progressive source dimensions changed")
+                raise CandidateInvariantError("Accepted progressive source dimensions changed")
     except OSError as error:
-        raise ComfyUIError("Accepted progressive source PNG is corrupt") from error
+        raise CandidateInvariantError("Accepted progressive source PNG is corrupt") from error
     return path
 
 
@@ -2450,7 +2458,7 @@ async def _attempt_progressive_output(*, state, document: dict, output,
                 or chain.get("engine_id") != output.engine_id
                 or chain.get("direction_id") != output.direction_id
                 or chain.get("layer_plan") != plan_record):
-            raise ComfyUIError("Progressive candidate identity changed")
+            raise CandidateInvariantError("Progressive candidate identity changed")
     else:
         chain = {
             "reference_number": reference_number, "engine_id": output.engine_id,
@@ -2471,17 +2479,22 @@ async def _attempt_progressive_output(*, state, document: dict, output,
             or len(chain["executions"]) != count
             or any(not isinstance(item, dict) or item.get("number") != number
                    for number, item in enumerate(chain["executions"], start=1))):
-        raise ComfyUIError("Progressive candidate state is malformed")
+        raise CandidateInvariantError("Progressive candidate state is malformed")
     if accepted:
         source = _verified_layer_source(directory, output.direction_id, accepted,
                                         chain["last_accepted_image_sha256"], spec.spec_sha256,
                                         output.engine_id)
         if str(source) != chain.get("last_accepted_image_path"):
-            raise ComfyUIError("Progressive source path changed")
+            raise CandidateInvariantError("Progressive source path changed")
         accepted_record = json.loads(_layer_record_path(
             directory, output.direction_id, accepted).read_text(encoding="utf-8"))
         if accepted_record.get("seed") != chain["chain_seed"]:
-            raise ComfyUIError("Progressive chain seed changed")
+            raise CandidateInvariantError("Progressive chain seed changed")
+        logger.info(
+            "event=progressive_resume reference=%s engine=%s direction=%s "
+            "accepted_layer=%s execution_count=%s",
+            reference_number, output.engine_id, output.direction_id, accepted, count,
+        )
     if accepted == 4:
         final = json.loads(_layer_record_path(directory, output.direction_id, 4).read_text(encoding="utf-8"))
         update_output(state, output.engine_id, output.direction_id, "complete",
@@ -2500,19 +2513,28 @@ async def _attempt_progressive_output(*, state, document: dict, output,
                                                      spec.spec_sha256, output.engine_id)
             record_path = _layer_record_path(directory, output.direction_id, layer.layer_id)
             while True:
-                prior = json.loads(record_path.read_text(encoding="utf-8")) if record_path.is_file() else {}
+                prior_bytes = record_path.read_bytes() if record_path.is_file() else None
+                prior = json.loads(prior_bytes) if prior_bytes is not None else {}
                 if prior.get("status") == "complete":
                     if (not chain["executions"] or
                             chain["executions"][-1].get("number") != prior.get("generation_execution_number") or
                             chain["executions"][-1].get("layer_id") != layer.layer_id):
-                        raise ComfyUIError("Completed layer execution metadata changed")
+                        raise CandidateInvariantError("Completed layer execution metadata changed")
                     chain["executions"][-1]["status"] = "accepted"
                     result = prior
                     break
                 in_flight = prior.get("status") in {"prepared", "submitted"}
-                pending_reservation = (not prior and bool(chain["executions"])
+                unresolved = (bool(chain["executions"])
+                              and chain["executions"][-1].get("status") == "in_flight"
+                              and chain["executions"][-1].get("layer_id") == layer.layer_id
+                              and prior.get("generation_execution_number") != chain["executions"][-1].get("number"))
+                if unresolved:
+                    raise ProgressiveInterruption("Unresolved diffusion submission requires reconciliation")
+                pending_reservation = (bool(chain["executions"])
                                        and chain["executions"][-1].get("status") == "reserved"
-                                       and chain["executions"][-1].get("layer_id") == layer.layer_id)
+                                       and chain["executions"][-1].get("layer_id") == layer.layer_id
+                                       and prior.get("generation_execution_number")
+                                       != chain["executions"][-1].get("number"))
                 if not in_flight and not pending_reservation and chain["generation_execution_count"] >= 9:
                     update_output(state, output.engine_id, output.direction_id, "failed",
                                   error="Progressive generation execution budget exhausted")
@@ -2525,11 +2547,10 @@ async def _attempt_progressive_output(*, state, document: dict, output,
                             chain["executions"][-1].get("number") != execution_number or
                             chain["executions"][-1].get("seed") != seed or
                             chain["executions"][-1].get("layer_id") != layer.layer_id):
-                        raise ComfyUIError("In-flight layer execution metadata changed")
+                        raise CandidateInvariantError("In-flight layer execution metadata changed")
                 else:
                     reservation = (chain["executions"][-1] if chain["executions"] else {})
-                    if (not prior and reservation.get("status") == "reserved"
-                            and reservation.get("layer_id") == layer.layer_id):
+                    if pending_reservation:
                         execution_number = reservation["number"]
                         seed = reservation["seed"]
                     else:
@@ -2547,10 +2568,10 @@ async def _attempt_progressive_output(*, state, document: dict, output,
                         write_json(state_path, chain)
                 history = summarize_failures(prior or None)
                 attempt = int(prior.get("attempt_count", 0)) + (0 if in_flight else 1)
-                compiled = compile_layer_prompt(spec, layer, attempt, reason,
-                                                failure_history=history)
-                profile = select_sampling_profile(output.engine_id, attempt, history)
                 try:
+                    compiled = compile_layer_prompt(spec, layer, attempt, reason,
+                                                    failure_history=history)
+                    profile = select_sampling_profile(output.engine_id, attempt, history)
                     result = await client.generate_image(
                         reference_number, output.engine_id, output.direction_id,
                         compiled.positive, compiled.negative, compiled_prompt=compiled,
@@ -2562,21 +2583,54 @@ async def _attempt_progressive_output(*, state, document: dict, output,
                         generation_execution_number=execution_number,
                         chain_seed_before=chain["chain_seed"],
                     )
-                except ComfyUIError as error:
+                except (ComfyUIError, OSError, ValueError) as error:
                     failed = json.loads(record_path.read_text(encoding="utf-8")) if record_path.is_file() else {}
-                    if not failed and not in_flight:
+                    current_execution = failed.get("generation_execution_number") == execution_number
+                    proven_unsubmitted = (isinstance(error, SubmissionRejected) or
+                                          not current_execution and not isinstance(error, SubmissionUncertain))
+                    if proven_unsubmitted:
+                        if isinstance(error, SubmissionRejected) and current_execution:
+                            if prior_bytes is None:
+                                record_path.unlink(missing_ok=True)
+                            else:
+                                write_bytes(record_path, prior_bytes)
+                        if (not chain["executions"] or
+                                chain["executions"][-1].get("number") != execution_number or
+                                chain["executions"][-1].get("status") != "reserved"):
+                            raise CandidateInvariantError("Unsubmitted execution reservation changed") from error
                         chain["executions"].pop()
                         chain["generation_execution_count"] -= 1
                         write_json(state_path, chain)
+                        logger.warning(
+                            "event=progressive_reservation_rolled_back reference=%s engine=%s "
+                            "direction=%s layer=%s execution=%s reason=%s",
+                            reference_number, output.engine_id, output.direction_id,
+                            layer.layer_id, execution_number, str(error)[:200],
+                        )
+                        if isinstance(error, (CandidateInvariantError, ValueError)):
+                            raise
+                        raise ProgressiveInterruption(str(error)) from error
+                    if isinstance(error, CandidateInvariantError):
                         raise
+                    if not current_execution:
+                        chain["executions"][-1]["status"] = "in_flight"
+                        write_json(state_path, chain)
+                        raise ProgressiveInterruption(str(error)) from error
                     if failed.get("chain_seed_after") != chain["chain_seed"]:
                         failed["chain_seed_after"] = chain["chain_seed"]
                         write_json(record_path, failed)
                     chain["executions"][-1]["status"] = failed.get("status", "failed")
                     chain["executions"][-1]["failure_category"] = failed.get("failure_category")
                     write_json(state_path, chain)
-                    if failed.get("status") not in {"rejected", "runtime_failed", "failed"}:
-                        raise
+                    if not failed.get("prompt_id") or failed.get("status") not in {
+                            "rejected", "runtime_failed", "failed"}:
+                        logger.warning(
+                            "event=progressive_submission_unresolved reference=%s engine=%s "
+                            "direction=%s layer=%s execution=%s reason=%s",
+                            reference_number, output.engine_id, output.direction_id,
+                            layer.layer_id, execution_number, str(error)[:200],
+                        )
+                        raise ProgressiveInterruption(str(error)) from error
                     if chain["generation_execution_count"] >= 9:
                         update_output(state, output.engine_id, output.direction_id, "failed",
                                       error=failed.get("rejection_reason") or str(error))
@@ -2883,6 +2937,21 @@ async def execute_image_job(
                                 and isinstance(error, ComfyUIError)
                                 and _pre_attempt_slot_is_clean(reference_number, output, record)
                             )
+                            resumable_progressive = isinstance(error, ProgressiveInterruption)
+                            if resumable_progressive:
+                                logger.warning(
+                                    "event=progressive_output_resumable reference=%s engine=%s "
+                                    "direction=%s reason=%s",
+                                    reference_number, output.engine_id, output.direction_id,
+                                    str(error)[:200],
+                                )
+                            elif isinstance(error, CandidateInvariantError):
+                                logger.error(
+                                    "event=progressive_invariant_failed reference=%s engine=%s "
+                                    "direction=%s reason=%s",
+                                    reference_number, output.engine_id, output.direction_id,
+                                    str(error)[:200],
+                                )
                             if int(record.get("attempt_count") or 0) < 9:
                                 logger.error(
                                     "event=candidate_stopped_early reference=%s engine=%s direction=%s "
@@ -2891,7 +2960,7 @@ async def execute_image_job(
                                     record.get("attempt_count", 0), failure_category(str(error)), str(error)[:300],
                                 )
                             update_output(state, output.engine_id, output.direction_id,
-                                          "pending" if resumable_preparation else "failed",
+                                          "pending" if resumable_preparation or resumable_progressive else "failed",
                                           error=str(error)[:300])
                             current_engine = None
                             newly_generated = 0

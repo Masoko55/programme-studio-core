@@ -759,6 +759,14 @@ class SubmissionUncertain(
     """The remote server may already have accepted the request."""
 
 
+class CandidateInvariantError(ComfyUIError):
+    """Persisted candidate identity or accepted source cannot be trusted."""
+
+
+class SubmissionRejected(ComfyUIError):
+    """ComfyUI confirmed that no diffusion prompt was accepted."""
+
+
 def workflow_name(
     engine_id: str,
 ) -> str:
@@ -2246,19 +2254,22 @@ class ComfyUIClient:
     async def upload_accepted_layer(self, path: Path, expected_sha256: str,
                                     engine_id: str) -> str:
         """Upload verified canonical pixels into ComfyUI's input storage."""
-        data = path.read_bytes()
+        try:
+            data = path.read_bytes()
+        except OSError as error:
+            raise CandidateInvariantError("Accepted layer PNG is missing") from error
         if hashlib.sha256(data).hexdigest() != expected_sha256:
-            raise ComfyUIError("Accepted layer SHA-256 mismatch")
+            raise CandidateInvariantError("Accepted layer SHA-256 mismatch")
         if not data.startswith(b"\x89PNG\r\n\x1a\n"):
-            raise ComfyUIError("Accepted layer is not PNG")
+            raise CandidateInvariantError("Accepted layer is not PNG")
         try:
             with Image.open(io.BytesIO(data)) as image:
                 image.verify()
             with Image.open(io.BytesIO(data)) as image:
                 if image.size != _workflow_dimensions(engine_id):
-                    raise ComfyUIError("Accepted layer dimensions changed")
+                    raise CandidateInvariantError("Accepted layer dimensions changed")
         except OSError as error:
-            raise ComfyUIError("Accepted layer PNG is corrupt") from error
+            raise CandidateInvariantError("Accepted layer PNG is corrupt") from error
         filename = f"programme-studio-{expected_sha256[:32]}.png"
         response = await self.request(
             "POST", "/upload/image", files={"image": (filename, data, "image/png")},
@@ -2703,14 +2714,10 @@ class ComfyUIClient:
                 )
             ).json()
 
-            if (
-                result.get(
-                    "node_errors"
-                )
-                or not result.get(
-                    "prompt_id"
-                )
-            ):
+            if not isinstance(result, dict):
+                raise SubmissionUncertain("ComfyUI returned an invalid prompt response; submission outcome is unknown.")
+
+            if result.get("node_errors") or not result.get("prompt_id"):
                 node_errors = (
                     result.get(
                         "node_errors"
@@ -2731,26 +2738,17 @@ class ComfyUIClient:
                         )[:1500]
                     )
 
-                record.update(
-                    status=(
-                        "runtime_failed"
-                    ),
-                    error=(
-                        message
-                    ),
-                    rejection_reason=(
-                        message
-                    ),
-                )
+                if not result.get("prompt_id") and not node_errors:
+                    raise SubmissionUncertain(
+                        "ComfyUI did not return a prompt ID; submission outcome is unknown."
+                    )
 
-                write_json(
-                    record_path,
-                    record,
-                )
-
-                raise ComfyUIError(
-                    message
-                )
+                record.update(status="runtime_failed", error=message,
+                              rejection_reason=message, prompt_id=result.get("prompt_id"))
+                write_json(record_path, record)
+                if not result.get("prompt_id"):
+                    raise SubmissionRejected(message)
+                raise ComfyUIError(message)
 
             prompt_id = (
                 result[
@@ -3219,7 +3217,7 @@ class ComfyUIClient:
             previous and spec_sha256 and previous.get("spec_sha256")
             and previous["spec_sha256"] != spec_sha256
         ):
-            raise ComfyUIError(
+            raise CandidateInvariantError(
                 "Candidate specification changed across attempts; "
                 "preserve this job and use a new reference."
             )
@@ -3477,7 +3475,7 @@ class ComfyUIClient:
             and previous.get("workflow_sha256")
             and previous["workflow_sha256"] != fingerprint
         ):
-            raise ComfyUIError(
+            raise CandidateInvariantError(
                 "Frozen workflow differs from stored candidate; use a new reference."
             )
 
@@ -3575,7 +3573,7 @@ class ComfyUIClient:
         )
         candidate_spec = build_candidate_spec(document, engine_id, direction_id)
         if spec_sha256 and candidate_spec.spec_sha256 != spec_sha256:
-            raise ComfyUIError("Candidate specification changed before native generation")
+            raise CandidateInvariantError("Candidate specification changed before native generation")
 
         brief = (
             document.get(

@@ -1103,34 +1103,33 @@ def compile_layer_prompt(spec: CandidateSpec, layer: LayerSpec, attempt: int,
                            identity[0] if identity else "",
                            finish[1] if finish else "")
     if spec.engine_id == "sdxl-1-0":
-        clip_g = _join_sections(foundation[0], foundation[1], foundation[2],
-                                foundation[7],
-                                identity[0] if identity else "",
-                                identity[2] if identity else "",
-                                finish[0] if finish else "", correction,
-                                "Quiet areas for text; no people or logos.", global_safety)
+        spatial = _sdxl_spatial_signature(design, 3)
+        clip_g = _join_sections(
+            f"Subject: {_first_words(subject, 7)}.",
+            f"Palette: {_first_words(palette, 18)}.", spatial,
+            f"Motif: {_first_words(_direction_motif(spec), 5)}." if identity else "",
+            f"Treatment: {_first_words(treatment, 5)}." if identity and treatment else "",
+            f"Atmosphere: {_first_words(', '.join(design['visual_semantics']['atmosphere_descriptors']), 3)}."
+            if finish and design['visual_semantics']['atmosphere_descriptors'] else "",
+            f"Correction: {_first_words(correction.removeprefix('Correction: '), 5)}."
+            if correction else "", "No people or logos.")
         if len(clip_g.split()) > 60:
-            clip_g = _join_sections(
-                f"Visual subject: {_first_words(subject, 7)}.",
-                f"Palette: {_first_words(palette, 22)}.",
-                f"Composition: {_first_words(design['composition_strategy'], 5)}.",
-                f"Motif: {_first_words(_direction_motif(spec), 6)}." if identity else "",
-                f"Treatment: {_first_words(treatment, 5)}." if identity and treatment else "",
-                f"Atmosphere: {_first_words(', '.join(design['visual_semantics']['atmosphere_descriptors']), 4)}."
-                if finish and design['visual_semantics']['atmosphere_descriptors'] else "",
-                f"Correction: {_first_words(correction.removeprefix('Correction: '), 5)}."
-                if correction else "",
-                "Quiet text areas; no people or logos.")
-        if len(clip_g.split()) > 60:
+            spatial = _sdxl_spatial_signature(design, 2)
             clip_g = _join_sections(
                 f"Subject: {_first_words(subject, 5)}.",
-                f"Palette: {_first_words(palette, 18)}.",
-                f"Composition: {_first_words(design['composition_strategy'], 4)}.",
+                f"Palette: {_first_words(palette, 15)}.", spatial,
                 f"Motif: {_first_words(_direction_motif(spec), 4)}." if identity else "",
                 f"Treatment: {_first_words(treatment, 4)}." if identity and treatment else "",
-                f"Atmosphere: {_first_words(', '.join(design['visual_semantics']['atmosphere_descriptors']), 3)}."
-                if finish and design['visual_semantics']['atmosphere_descriptors'] else "",
-                "Quiet text areas; no people or logos.")
+                f"Correction: {_first_words(correction.removeprefix('Correction: '), 4)}."
+                if correction else "", "No people or logos.")
+        if len(clip_g.split()) > 60:
+            clip_g = _join_sections(
+                f"Subject: {_first_words(subject, 3)}.",
+                f"Palette: {_first_words(palette, 12)}.", spatial,
+                f"Motif: {_first_words(_direction_motif(spec), 3)}." if identity else "",
+                f"Treatment: {_first_words(treatment, 3)}." if identity and treatment else "",
+                f"Correction: {_first_words(correction.removeprefix('Correction: '), 3)}."
+                if correction else "", "No people or logos.")
         return replace(compiled, positive=positive, clip_l=clip_l, clip_g=clip_g,
                        t5=None, truncated=len(clip_g.split()) > 60,
                        conditioning_coverage=layer_coverage({"positive": positive,
@@ -1211,6 +1210,51 @@ def _spatial_instruction(design: dict) -> str:
     )
     choices = [label for pattern, label in patterns if re.search(pattern, text, re.I)]
     return ", ".join(dict.fromkeys(choices[:4])) or "balanced layered composition"
+
+
+def _sdxl_spatial_signature(design: dict, words: int = 3, *, terse: bool = False) -> str:
+    """Keep each supplied direction axis visible within SDXL's short encoder budget."""
+    fields = (("Composition", "composition_strategy"), ("Focal", "focal_strategy"),
+              ("Depth", "depth_strategy"), ("Perimeter", "border_or_perimeter_strategy"),
+              ("Quiet region 1", "title_safe_region_strategy"),
+              ("Quiet region 2", "programme_safe_region_strategy"))
+    def compact(value: str, key: str) -> str:
+        tokens = str(value).split()
+        cue = re.compile(r"\b(?:asymmetr\w*|symmetr\w*|diagonal|curv\w*|radial|"
+                         r"foreground|midground|background|reced\w*|layer\w*|"
+                         r"upper|lower|left|right|cent\w*|outer|inner|edge\w*|"
+                         r"broken|irregular|open|quiet|calm|cluster\w*|mass\w*|"
+                         r"sweep\w*|frame\w*|shallow)\b", re.I)
+        salient = [token.strip(".,;:") for token in tokens if cue.search(token)]
+        if len(salient) < words:
+            return " ".join(salient)
+        if key in {"focal_strategy", "title_safe_region_strategy", "programme_safe_region_strategy"}:
+            location = re.search(r"\b(?:upper|lower)\s+(?:left|right|cent\w*)\b",
+                                 " ".join(salient), re.I)
+            if location and words == 2:
+                return location.group(0)
+            return " ".join(salient[-words:])
+        if key == "depth_strategy" and words > 1:
+            depth_tail = next((item for item in reversed(salient)
+                               if re.match(r"reced\w*|shallow|layer\w*", item, re.I)), salient[-1])
+            return " ".join((salient[0], depth_tail,
+                             *(salient[-(words - 2):] if words > 2 else ())))
+        return " ".join(salient[:words])
+
+    if terse:
+        values = {key: compact(design[key], 2).replace(" ", "-")
+                  for _, key in fields if design.get(key) and compact(design[key], 2)}
+        return _join_sections(
+            f"composition-{values['composition_strategy']};" if values.get("composition_strategy") else "",
+            f"focal-{values['focal_strategy']};" if values.get("focal_strategy") else "",
+            f"depth-{values['depth_strategy']};" if values.get("depth_strategy") else "",
+            f"perimeter-{values['border_or_perimeter_strategy']};" if values.get("border_or_perimeter_strategy") else "",
+            (f"quiet-{values.get('title_safe_region_strategy', '')}/"
+             f"{values.get('programme_safe_region_strategy', '')}.")
+            if values.get("title_safe_region_strategy") or values.get("programme_safe_region_strategy") else "")
+    parts = [f"{label}: {compact(design[key], key)}"
+             for label, key in fields if design.get(key) and compact(design[key], key)]
+    return "; ".join(parts) + "." if parts else ""
 
 
 def retry_strength_level(attempt: int) -> str:
@@ -1702,6 +1746,19 @@ def _concise_runtime_prompt(compiled: CompiledPrompt, spec: CandidateSpec,
                          f"Mood: {_first_words(mood, 2)}." if mood else ""):
             if optional and len(_join_sections(clip_g, optional).split()) <= 60:
                 clip_g = _join_sections(clip_g, optional)
+    if spec.engine_id == "sdxl-1-0":
+        spatial_signature = _sdxl_spatial_signature(design, terse=True)
+        if len(clip_l.split()) < 35:
+            spatial_g = _join_sections(clip_g, spatial_signature)
+            if len(spatial_g.split()) > 60 and mood_line:
+                spatial_g = spatial_g.replace(mood_line,
+                                              f"Mood: {_first_words(mood, 2)}.", 1)
+            clip_g = spatial_g
+        else:
+            clip_l = _join_sections(clip_l, spatial_signature)
+            if len(clip_l.split()) > 75:
+                clip_l = _join_sections(f"Visual subject: {_first_words(subject, 6)}.",
+                                        palette_l_line, spatial_signature)
     positive = _join_sections(positive_source.replace(correction, "") if correction else positive_source,
                              motif_line if motif_line not in clip_g else "",
                              spatial_line if spec.engine_id == "sd-3-5-medium" and spatial_line not in clip_g else "",

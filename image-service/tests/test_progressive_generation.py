@@ -20,7 +20,7 @@ from app.services.image_execution import execute_image_job
 from app.schemas.image_job_state import ImageJobState, ImageOutputRecord
 from app.services.job_persistence import persist_image_job_state
 from app.services.layer_plan import build_layer_plan, validation_design
-from app.services.prompt_compiler import compile_layer_prompt
+from app.services.prompt_compiler import _sdxl_spatial_contract, compile_layer_prompt
 from tests.test_candidate_spec_compiler import CASES, document_for
 from tests.test_candidate_retry_integration import document
 
@@ -685,6 +685,80 @@ class ProgressiveGenerationTests(unittest.TestCase):
                 for cue in ("diagonal", "lower right", "receding", "broken outer",
                             "upper centre", "lower left"):
                     self.assertIn(cue, active)
+
+    def test_sdxl_relational_contract_survives_layers_retries_and_workflow(self):
+        source = document_for(CASES[0])
+        source["brief"].update(background_inspiration="Abstract geometric forms",
+                               grill_me_context={"reference_detected": True,
+                                                 "reference_name": "Masked Hero",
+                                                 "generation_constraints": ["No characters"]})
+        base = source["directions"][0]["direction"]
+        directions = []
+        for direction_id, composition, focal, depth, perimeter, title, programme in (
+            ("A", "diagonal traversal from lower-left toward upper-right with primary visual mass concentrated on the left",
+             "highest contrast focal point in lower-right", "foreground concentrated on the left, forms becoming softer and smaller toward the right",
+             "open perimeter", "quiet upper-right", "quiet lower-right"),
+            ("B", "diagonal traversal from upper-right toward lower-left with primary visual mass concentrated on the right",
+             "upper-left focal point", "foreground on the right; forms recede toward the left",
+             "framed perimeter", "quiet upper-left", "quiet lower-centre"),
+            ("C", "asymmetric horizontal traversal with primary visual mass concentrated on the lower-right",
+             "off-centre lower-right focal point", "layered foreground to background depth",
+             "softened perimeter", "quiet upper-left", "quiet lower-right"),
+        ):
+            directions.append({"direction": {**base, "direction_id": direction_id,
+                "composition_strategy": composition, "focal_strategy": focal,
+                "depth_strategy": depth, "border_or_perimeter_strategy": perimeter,
+                "title_safe_region_strategy": title,
+                "programme_safe_region_strategy": programme}})
+        source["directions"] = directions
+        expected = {
+            "A": ("lower left→upper right", "mass left", "focal lower right", "depth recedes right",
+                  "perimeter open", "title quiet upper right", "programme quiet lower right"),
+            "B": ("upper right→lower left", "mass right", "focal upper left", "depth recedes left",
+                  "perimeter framed", "title quiet upper left", "programme quiet lower centre"),
+            "C": ("flow horizontal", "mass lower right", "focal lower right", "depth foreground→background",
+                  "perimeter softened", "title quiet upper left", "programme quiet lower right"),
+        }
+        contracts = {}
+        for direction_id in expected:
+            spec = build_candidate_spec(source, "sdxl-1-0", direction_id)
+            contracts[direction_id] = _sdxl_spatial_contract(spec)
+            for layer in build_layer_plan(spec).layers:
+                for attempt, reason in ((1, ""), (9, "PALETTE_OFF"),
+                                        (9, "PALETTE_ROLE_DRIFT"), (9, "PRIMARY_MISSING"),
+                                        (9, "SECONDARY_MISSING"), (9, "HUMAN"),
+                                        (9, "CHARACTER"), (9, "TEXT_OR_LOGO"),
+                                        (9, "TREATMENT_DRIFT")):
+                    compiled = compile_layer_prompt(spec, layer, attempt, reason)
+                    workflow = build_workflow("sdxl-1-0", compiled.positive, compiled.negative,
+                                              123, "test/relational", compiled_prompt=compiled)
+                    active = workflow["16"]["inputs"]["text_g"].casefold()
+                    self.assertLessEqual(len(active.split()), 60)
+                    for cue in expected[direction_id]:
+                        self.assertIn(cue, active)
+                    self.assertNotIn("masked hero", active)
+                    self.assertEqual(active, compiled.clip_g.casefold())
+        self.assertEqual(len(set(contracts.values())), 3)
+
+    def test_sdxl_progressive_unknown_spatial_vocabulary_is_source_derived(self):
+        source = document_for(CASES[1])
+        source["directions"][0]["direction"].update(
+            composition_strategy="visual activity travels from one side toward a distant opening",
+            focal_strategy="strongest visual emphasis gathered beside the principal opening",
+            depth_strategy="large forms overlap progressively with smaller distant structures",
+            border_or_perimeter_strategy="decorative structure dissipates toward the boundaries",
+            title_safe_region_strategy="restrained activity surrounding the heading area",
+            programme_safe_region_strategy="reduced activity around the information area",
+        )
+        spec = build_candidate_spec(source, "sdxl-1-0", "B")
+        compiled = compile_layer_prompt(spec, build_layer_plan(spec).layers[0], 1)
+        active = compiled.clip_g.casefold()
+        for cue in ("distant opening", "strongest principal opening", "large distant structures",
+                    "decorative the boundaries", "restrained calm area", "reduced calm area"):
+            self.assertIn(cue, active)
+        self.assertLessEqual(len(active.split()), 60)
+        self.assertNotIn("heading", active)
+        self.assertNotIn("information", active)
 
     def test_sdxl_verbose_direction_fallback_keeps_late_spatial_cues_and_character_safety(self):
         source = document_for(CASES[0])

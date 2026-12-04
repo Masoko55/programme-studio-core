@@ -1103,7 +1103,7 @@ def compile_layer_prompt(spec: CandidateSpec, layer: LayerSpec, attempt: int,
                            identity[0] if identity else "",
                            finish[1] if finish else "")
     if spec.engine_id == "sdxl-1-0":
-        spatial = _sdxl_spatial_signature(design, 3)
+        spatial = _sdxl_spatial_signature(spec, 3)
         clip_g = _join_sections(
             f"Subject: {_first_words(subject, 7)}.",
             f"Palette: {_first_words(palette, 18)}.", spatial,
@@ -1114,7 +1114,7 @@ def compile_layer_prompt(spec: CandidateSpec, layer: LayerSpec, attempt: int,
             f"Correction: {_first_words(correction.removeprefix('Correction: '), 5)}."
             if correction else "", "No people or logos.")
         if len(clip_g.split()) > 60:
-            spatial = _sdxl_spatial_signature(design, 2)
+            spatial = _sdxl_spatial_signature(spec, 2)
             clip_g = _join_sections(
                 f"Subject: {_first_words(subject, 5)}.",
                 f"Palette: {_first_words(palette, 15)}.", spatial,
@@ -1212,13 +1212,14 @@ def _spatial_instruction(design: dict) -> str:
     return ", ".join(dict.fromkeys(choices[:4])) or "balanced layered composition"
 
 
-def _sdxl_spatial_signature(design: dict, words: int = 3, *, terse: bool = False) -> str:
+def _sdxl_spatial_signature(spec: CandidateSpec, words: int = 3, *, terse: bool = False) -> str:
     """Keep each supplied direction axis visible within SDXL's short encoder budget."""
+    design = spec.visual_design
     fields = (("Composition", "composition_strategy"), ("Focal", "focal_strategy"),
               ("Depth", "depth_strategy"), ("Perimeter", "border_or_perimeter_strategy"),
               ("Quiet region 1", "title_safe_region_strategy"),
               ("Quiet region 2", "programme_safe_region_strategy"))
-    def compact(value: str, key: str) -> str:
+    def compact(value: str, key: str, limit: int) -> str:
         tokens = str(value).split()
         cue = re.compile(r"\b(?:asymmetr\w*|symmetr\w*|diagonal|curv\w*|radial|"
                          r"foreground|midground|background|reced\w*|layer\w*|"
@@ -1226,24 +1227,33 @@ def _sdxl_spatial_signature(design: dict, words: int = 3, *, terse: bool = False
                          r"broken|irregular|open|quiet|calm|cluster\w*|mass\w*|"
                          r"sweep\w*|frame\w*|shallow)\b", re.I)
         salient = [token.strip(".,;:") for token in tokens if cue.search(token)]
-        if len(salient) < words:
+        if not salient:
+            source = _background_only(str(value), spec)
+            if key in {"title_safe_region_strategy", "programme_safe_region_strategy"}:
+                source = re.sub(r"\b(?:heading|information|copy|caption)\b",
+                                "visual calm", source, flags=re.I)
+            source_words = [token for token in source.split() if token.strip(".,;:")]
+            if len(source_words) > limit:
+                source_words = [source_words[0], *source_words[-(limit - 1):]]
+            return " ".join(source_words)
+        if len(salient) < limit:
             return " ".join(salient)
         if key in {"focal_strategy", "title_safe_region_strategy", "programme_safe_region_strategy"}:
             location = re.search(r"\b(?:upper|lower)\s+(?:left|right|cent\w*)\b",
                                  " ".join(salient), re.I)
-            if location and words == 2:
+            if location and limit == 2:
                 return location.group(0)
-            return " ".join(salient[-words:])
-        if key == "depth_strategy" and words > 1:
+            return " ".join(salient[-limit:])
+        if key == "depth_strategy" and limit > 1:
             depth_tail = next((item for item in reversed(salient)
                                if re.match(r"reced\w*|shallow|layer\w*", item, re.I)), salient[-1])
             return " ".join((salient[0], depth_tail,
-                             *(salient[-(words - 2):] if words > 2 else ())))
-        return " ".join(salient[:words])
+                             *(salient[-(limit - 2):] if limit > 2 else ())))
+        return " ".join(salient[:limit])
 
     if terse:
-        values = {key: compact(design[key], 2).replace(" ", "-")
-                  for _, key in fields if design.get(key) and compact(design[key], 2)}
+        values = {key: compact(design[key], key, 2).replace(" ", "-")
+                  for _, key in fields if design.get(key) and compact(design[key], key, 2)}
         return _join_sections(
             f"composition-{values['composition_strategy']};" if values.get("composition_strategy") else "",
             f"focal-{values['focal_strategy']};" if values.get("focal_strategy") else "",
@@ -1252,8 +1262,8 @@ def _sdxl_spatial_signature(design: dict, words: int = 3, *, terse: bool = False
             (f"quiet-{values.get('title_safe_region_strategy', '')}/"
              f"{values.get('programme_safe_region_strategy', '')}.")
             if values.get("title_safe_region_strategy") or values.get("programme_safe_region_strategy") else "")
-    parts = [f"{label}: {compact(design[key], key)}"
-             for label, key in fields if design.get(key) and compact(design[key], key)]
+    parts = [f"{label}: {compact(design[key], key, words)}"
+             for label, key in fields if design.get(key) and compact(design[key], key, words)]
     return "; ".join(parts) + "." if parts else ""
 
 
@@ -1747,7 +1757,7 @@ def _concise_runtime_prompt(compiled: CompiledPrompt, spec: CandidateSpec,
             if optional and len(_join_sections(clip_g, optional).split()) <= 60:
                 clip_g = _join_sections(clip_g, optional)
     if spec.engine_id == "sdxl-1-0":
-        spatial_signature = _sdxl_spatial_signature(design, terse=True)
+        spatial_signature = _sdxl_spatial_signature(spec, terse=True)
         if len(clip_l.split()) < 35:
             spatial_g = _join_sections(clip_g, spatial_signature)
             if len(spatial_g.split()) > 60 and mood_line:
@@ -1784,6 +1794,54 @@ def _concise_runtime_prompt(compiled: CompiledPrompt, spec: CandidateSpec,
                       "", value, flags=re.I).strip()
     cleaned = {name: clean(value) for name, value in
                (("positive", positive), ("clip_l", clip_l), ("clip_g", clip_g), ("t5", t5))}
+    if spec.engine_id == "sdxl-1-0" and len(cleaned["clip_g"].split()) > 60:
+        for optional in (mood_line, audience_line, sdxl_event_line):
+            if len(cleaned["clip_g"].split()) <= 60:
+                break
+            optional = clean(optional) if optional else ""
+            if optional:
+                cleaned["clip_g"] = cleaned["clip_g"].replace(optional, "", 1).strip()
+        if len(cleaned["clip_g"].split()) > 60:
+            spatial_core = "" if spatial_signature in cleaned["clip_l"] else spatial_signature
+            composition_core = (f"Composition: {_first_words(composition, 3)}."
+                                if not spatial_core and composition else "")
+            treatment_core = _sdxl_visual_treatment(treatment, motif, 6)
+            policy_core = "Distributed abstract motifs; no literal objects." if motif_policy_line else ""
+            safety_core = ("No human or costumed figures."
+                           if design.get("characters_prohibited") or intrusion_positive else "")
+            correction_core = (f"{compiled.retry_stage}: {_first_words(short_correction, 5)}."
+                               if correction else "")
+            subject_core = f"Visual subject: {_first_words(subject, 6)}."
+            palette_core = f"Palette: {full_relationship}"
+            def required_core() -> str:
+                return clean(_join_sections(
+                    subject_core, palette_core,
+                    f"Treatment: {treatment_core}." if treatment_core else "",
+                    spatial_core, composition_core, policy_core, safety_core,
+                    "Persistent palette recovery." if persistent_palette else "",
+                    correction_core))
+            compacted = required_core()
+            if len(compacted.split()) > 60:
+                policy = palette_relationship_policy(design["palette_relationship"],
+                                                     design.get("palette_relationship_source"),
+                                                     spec.secondary_colour)
+                if policy["explicit"]:
+                    roles = "; ".join(f"{item['role'].capitalize()} {item['colour']}"
+                                      for item in design["requested_palette"])
+                    palette_core = f"Palette: {roles}; {_first_words(policy['relationship'], 8)}; " + (
+                        "neutrals only fine detail." if chromatic_ownership else "neutrals support shading only.")
+                else:
+                    palette_core = f"Palette: {_concise_palette_relationship(spec, include_explicit=False)}"
+                compacted = required_core()
+            if len(compacted.split()) > 60:
+                subject_core = f"Visual subject: {_first_words(subject, 3)}."
+                treatment_core = _sdxl_visual_treatment(treatment, motif, 3)
+                correction_core = (f"{compiled.retry_stage}: {_first_words(short_correction, 3)}."
+                                   if correction else "")
+                compacted = required_core()
+            cleaned["clip_g"] = compacted
+        if len(cleaned["clip_g"].split()) > 60:
+            raise ValueError("SDXL required conditioning exceeds the 60-word CLIP-G budget")
     if spec.engine_id == "flux-2":
         cleaned["positive"] = _join_sections(
             cleaned["positive"],

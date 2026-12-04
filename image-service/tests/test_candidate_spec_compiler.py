@@ -2,7 +2,7 @@ import unittest
 import inspect
 
 from app.services.candidate_spec import _characters_explicitly_prohibited, build_candidate_spec
-from app.services.prompt_compiler import (_background_only, _sdxl_visual_treatment, _treatment_covered, compile_candidate_prompt,
+from app.services.prompt_compiler import (_background_only, _sdxl_spatial_signature, _sdxl_visual_treatment, _treatment_covered, compile_candidate_prompt,
                                           failure_category, runtime_retry_category)
 from app.services.comfyui_client import build_workflow
 from app.services.sampling_profiles import FailureHistorySummary
@@ -85,6 +85,94 @@ def document_for(case, direction_id="B"):
 
 
 class CandidateSpecCompilerTests(unittest.TestCase):
+    def test_unknown_spatial_words_survive_sdxl_workflow_without_display_nouns(self):
+        source = document_for(CASES[1])
+        source["directions"][0]["direction"].update(
+            composition_strategy="visual activity travels from one side of the canvas toward the opposite corner",
+            focal_strategy="strongest visual emphasis gathered beside the principal opening",
+            depth_strategy="large forms overlap progressively with smaller distant structures",
+            border_or_perimeter_strategy="decorative structure gradually dissipates toward the boundaries",
+            title_safe_region_strategy="reduced visual activity surrounding the heading area",
+            programme_safe_region_strategy="restrained decorative activity around the information area",
+        )
+        spec = build_candidate_spec(source, "sdxl-1-0", "B")
+        signature = _sdxl_spatial_signature(spec, terse=True).replace("-", " ")
+        for cue in ("visual corner", "strongest opening", "large structures",
+                    "decorative boundaries", "reduced area", "restrained area"):
+            self.assertIn(cue, signature)
+        compiled = compile_candidate_prompt(spec, 1, concise=True)
+        workflow = build_workflow("sdxl-1-0", compiled.positive, compiled.negative,
+                                  123, "test/unknown-spatial", compiled_prompt=compiled)
+        active = " ".join(workflow["16"]["inputs"][key]
+                          for key in ("text_l", "text_g")).casefold().replace("-", " ")
+        for cue in ("visual corner", "strongest opening", "large structures",
+                    "decorative boundaries", "reduced area", "restrained area"):
+            self.assertIn(cue, active)
+        for display_word in ("heading", "information", "panel", "banner"):
+            self.assertNotIn(display_word, active)
+
+    def test_sdxl_final_normal_budget_keeps_spatial_palette_safety_and_retry(self):
+        from tests.test_semantic_foundation import document
+
+        source = document()
+        source["brief"].update(
+            event_type="community arts celebration for invited families",
+            theme_reference_treatment=("sculptural mineral ribbons with luminous contours "
+                                       "flowing through the surrounding space"),
+            grill_me_context={"generation_constraints": ["No characters"]},
+        )
+        source["brief"]["visual_semantics"]["atmosphere_descriptors"] = [
+            "quietly luminous", "meditative", "warm celebratory energy"]
+        spec = build_candidate_spec(source, "sdxl-1-0", "A")
+        for attempt, reason in ((1, ""), (9, "TREATMENT_DRIFT: missing movement")):
+            compiled = compile_candidate_prompt(spec, attempt, reason, concise=True)
+            active = compiled.clip_g.casefold()
+            self.assertLessEqual(len(active.split()), 60)
+            self.assertLess(len(compiled.clip_l.split()), 35)
+            for cue in ("composition-asymmetric", "focal-off-centre", "depth-foreground",
+                        "perimeter-open", "quiet-", "upper", "lower",
+                        "primary navy", "secondary gold", "neutrals only fine detail",
+                        "no human or costumed figures"):
+                self.assertIn(cue, active)
+            if attempt > 1:
+                self.assertIn("viewpoint", active)
+            workflow = build_workflow("sdxl-1-0", compiled.positive, compiled.negative,
+                                      123, "test/normal-budget", compiled_prompt=compiled)
+            self.assertEqual(workflow["16"]["inputs"]["text_g"], compiled.clip_g)
+
+    def test_sdxl_verbose_brief_keeps_both_palette_roles_and_six_spatial_axes(self):
+        source = document_for(CASES[0])
+        source["brief"].update(
+            event_type="community arts celebration for invited families",
+            palette_relationship=("Primary royal blue fills the principal surfaces while "
+                                  "secondary red marks the moving edges and neutral detail remains subordinate"),
+            palette_relationship_source="user_explicit",
+            theme_reference_treatment=("layered architectural forms with sweeping visual movement "
+                                       "and restrained luminous detailing along the outer structure"),
+            visual_semantics={"atmosphere_descriptors": ["warm", "vibrant", "welcoming"],
+                              "audience_descriptors": ["families and invited guests"]},
+            grill_me_context={"generation_constraints": ["No characters"]},
+        )
+        source["directions"][0]["direction"].update(
+            composition_strategy="asymmetric diagonal movement through layered forms",
+            focal_strategy="main visual structure concentrated toward lower right",
+            depth_strategy="clear foreground to middle ground to far receding background",
+            border_or_perimeter_strategy="irregular broken frame along outer edges",
+            title_safe_region_strategy="integrated low detail breathing room across upper centre",
+            programme_safe_region_strategy="integrated low detail breathing room across lower left",
+        )
+        spec = build_candidate_spec(source, "sdxl-1-0", "B")
+        for attempt, reason in ((1, ""), (9, "TREATMENT_DRIFT: missing movement")):
+            compiled = compile_candidate_prompt(spec, attempt, reason, concise=True)
+            self.assertLessEqual(len(compiled.clip_g.split()), 60)
+            active = " ".join((compiled.clip_l, compiled.clip_g)).casefold().replace("-", " ")
+            for cue in ("primary royal blue", "secondary red", "asymmetric diagonal",
+                        "lower right", "foreground receding", "irregular broken",
+                        "upper centre", "lower left", "no human or costumed figures"):
+                self.assertIn(cue, active)
+            if attempt > 1:
+                self.assertIn("viewpoint", active)
+
     def test_sdxl_normal_spatial_signature_reaches_workflow_and_differs_by_direction(self):
         source = document_for(CASES[1])
         directions = []
@@ -112,7 +200,7 @@ class CandidateSpecCompilerTests(unittest.TestCase):
                 conditioning = " ".join((workflow["16"]["inputs"]["text_l"],
                                          workflow["16"]["inputs"]["text_g"]))
                 for cue in ("asymmetric layered", focal, "foreground background", perimeter,
-                            "quiet upper", "quiet lower"):
+                            "upper centre", "lower left"):
                     self.assertIn(cue, conditioning.casefold().replace("-", " "))
                 self.assertLessEqual(len(compiled.clip_l.split()), 75)
                 if attempt == 1:

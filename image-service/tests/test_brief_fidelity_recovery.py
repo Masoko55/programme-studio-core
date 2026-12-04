@@ -1249,6 +1249,17 @@ class BriefFidelityRecoveryTests(unittest.TestCase):
             result, _ = self._assess(brief, {**scores, "text_evidence": evidence})
             self.assertFalse(hard_fidelity_failure(result))
 
+    def test_visible_quoted_phrase_in_vision_reason_cannot_pass_as_no_text(self):
+        brief = {"primary_visual_subject": "abstract layered marks"}
+        scores = {"subject_score": .9, "unrequested_text_visible": False,
+                  "reason": "The visible 'HAPPY BIRTHDAY' text slightly reduces fidelity."}
+        result, _ = self._assess(brief, scores)
+        self.assertEqual(result["decision"], "TEXT_OR_LOGO")
+        self.assertTrue(hard_fidelity_failure(result))
+        harmless, _ = self._assess(brief, {**scores,
+            "reason": "No visible text; the abstract marks remain decorative."})
+        self.assertFalse(hard_fidelity_failure(harmless))
+
     def test_motif_only_retries_one_missing_boolean_then_fails_closed(self):
         brief = {"primary_visual_subject": "abstract layered marks",
                  "motif_literalization_policy": "motif_only",

@@ -1545,6 +1545,14 @@ def assess_subject_adherence(
                                       r"typography|writing|watermark)\b", text_evidence, re.I))
                    and bool(re.search(r"\b(?:upper|lower|left|right|middle|center|centre|"
                                       r"rows?|clusters?|lines?)\b", text_evidence, re.I)))
+    # A concrete quoted phrase in an affirmative visible-text explanation is
+    # evidence even if the model contradicts itself in its boolean field.
+    visible_phrase = re.search(
+        r"\b(?:visible|readable)\s+['\"]([A-Za-z]+(?:\s+[A-Za-z]+)+)['\"]\s+"
+        r"(?:text|words?|lettering)\b", str(answer.get("reason") or ""), re.I)
+    if visible_phrase:
+        text_signal = True
+        text_evidence = visible_phrase.group(0)[:240]
     requested_logo = re.search(
         r"\b(?:logo|emblem|insignia)s?\b",
         " ".join((subject, motif_structure, *motifs)), re.I,

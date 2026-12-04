@@ -1016,8 +1016,11 @@ def compile_candidate_prompt(spec: CandidateSpec, attempt: int, reason: str = ""
 def compile_layer_prompt(spec: CandidateSpec, layer: LayerSpec, attempt: int,
                          reason: str = "", *, failure_history=None) -> CompiledPrompt:
     """Compile active requirements once for each engine's native channels."""
-    compiled = compile_candidate_prompt(spec, attempt, reason, concise=True,
-                                        failure_history=failure_history)
+    compiled = (compile_layer_prompt(spec, replace(layer, layer_id=3), attempt, reason,
+                                     failure_history=failure_history)
+                if spec.engine_id == "sdxl-1-0" and layer.layer_id == 4 else
+                compile_candidate_prompt(spec, attempt, reason, concise=True,
+                                         failure_history=failure_history))
     if layer.layer_id == 4:
         integration = ("Preserve established subject, composition, palette and motif topology; "
                        "integrate hierarchy and finish without new subjects, text or colours.")
@@ -1103,33 +1106,29 @@ def compile_layer_prompt(spec: CandidateSpec, layer: LayerSpec, attempt: int,
                            identity[0] if identity else "",
                            finish[1] if finish else "")
     if spec.engine_id == "sdxl-1-0":
-        spatial = _sdxl_spatial_signature(spec, 3)
-        clip_g = _join_sections(
-            f"Subject: {_first_words(subject, 7)}.",
-            f"Palette: {_first_words(palette, 18)}.", spatial,
-            f"Motif: {_first_words(_direction_motif(spec), 5)}." if identity else "",
-            f"Treatment: {_first_words(treatment, 5)}." if identity and treatment else "",
-            f"Atmosphere: {_first_words(', '.join(design['visual_semantics']['atmosphere_descriptors']), 3)}."
-            if finish and design['visual_semantics']['atmosphere_descriptors'] else "",
-            f"Correction: {_first_words(correction.removeprefix('Correction: '), 5)}."
-            if correction else "", "No people or logos.")
-        if len(clip_g.split()) > 60:
-            spatial = _sdxl_spatial_signature(spec, 2)
-            clip_g = _join_sections(
-                f"Subject: {_first_words(subject, 5)}.",
-                f"Palette: {_first_words(palette, 15)}.", spatial,
-                f"Motif: {_first_words(_direction_motif(spec), 4)}." if identity else "",
-                f"Treatment: {_first_words(treatment, 4)}." if identity and treatment else "",
-                f"Correction: {_first_words(correction.removeprefix('Correction: '), 4)}."
+        spatial = _sdxl_spatial_contract(spec)
+        subject_words, palette_words, motif_words, treatment_words, correction_words = 7, 18, 5, 5, 5
+        def required() -> str:
+            return _join_sections(
+                f"Subject: {_first_words(subject, subject_words)}.",
+                f"Palette: {_first_words(palette, palette_words)}.", spatial,
+                f"Motif: {_first_words(_direction_motif(spec), motif_words)}." if identity else "",
+                f"Treatment: {_first_words(treatment, treatment_words)}." if identity and treatment else "",
+                _motif_policy_instruction(spec) if identity else "",
+                f"Correction: {_first_words(correction.removeprefix('Correction: '), correction_words)}."
                 if correction else "", "No people or logos.")
+        clip_g = required()
+        for limits in ((5, 15, 4, 4, 4), (3, 12, 3, 3, 3), (2, 8, 2, 2, 2)):
+            if len(clip_g.split()) <= 60:
+                break
+            subject_words, palette_words, motif_words, treatment_words, correction_words = limits
+            clip_g = required()
         if len(clip_g.split()) > 60:
-            clip_g = _join_sections(
-                f"Subject: {_first_words(subject, 3)}.",
-                f"Palette: {_first_words(palette, 12)}.", spatial,
-                f"Motif: {_first_words(_direction_motif(spec), 3)}." if identity else "",
-                f"Treatment: {_first_words(treatment, 3)}." if identity and treatment else "",
-                f"Correction: {_first_words(correction.removeprefix('Correction: '), 3)}."
-                if correction else "", "No people or logos.")
+            raise ValueError("SDXL progressive spatial contract exceeds the 60-word CLIP-G budget")
+        mood = (f"Atmosphere: {_first_words(', '.join(design['visual_semantics']['atmosphere_descriptors']), 3)}."
+                if finish and design['visual_semantics']['atmosphere_descriptors'] else "")
+        if mood and len(_join_sections(clip_g, mood).split()) <= 60:
+            clip_g = _join_sections(clip_g, mood)
         return replace(compiled, positive=positive, clip_l=clip_l, clip_g=clip_g,
                        t5=None, truncated=len(clip_g.split()) > 60,
                        conditioning_coverage=layer_coverage({"positive": positive,
@@ -1265,6 +1264,71 @@ def _sdxl_spatial_signature(spec: CandidateSpec, words: int = 3, *, terse: bool 
     parts = [f"{label}: {compact(design[key], key, words)}"
              for label, key in fields if design.get(key) and compact(design[key], key, words)]
     return "; ".join(parts) + "." if parts else ""
+
+
+def _sdxl_spatial_contract(spec: CandidateSpec) -> str:
+    """Compress supplied spatial strategies while retaining their relationships."""
+    design = spec.visual_design
+    location = r"(?:upper|top|lower|bottom)[- ](?:left|right|cent(?:er|re))|(?:left|right|(?<!off-)cent(?:er|re))"
+
+    def place(text: str) -> str:
+        match = re.search(rf"\b({location})\b", text, re.I)
+        return (match.group(1).lower().replace("top", "upper").replace("bottom", "lower")
+                .replace("-", " ")) if match else ""
+
+    def fallback(text: str, count: int = 3) -> str:
+        safe = _background_only(text, spec)
+        safe = re.sub(r"\b(?:heading|information|copy|caption)\b", "visual calm", safe, flags=re.I)
+        words = safe.split()
+        return " ".join(words if len(words) <= count else [words[0], *words[-(count - 1):]])
+
+    composition = str(design.get("composition_strategy") or "")
+    focal = str(design.get("focal_strategy") or "")
+    depth = str(design.get("depth_strategy") or "")
+    perimeter = str(design.get("border_or_perimeter_strategy") or "")
+    flow = re.search(rf"\b(?:from\s+)?({location})\s+(?:toward|towards|to|into|across\s+to)\s+(?:the\s+)?({location})\b",
+                     composition, re.I)
+    if flow:
+        movement = f"{place(flow.group(1))}→{place(flow.group(2))}"
+        if re.search(r"\bdiagonal\b", composition, re.I):
+            movement = f"diagonal {movement}"
+    else:
+        movement = next((word for word in ("diagonal", "horizontal", "vertical", "radial", "asymmetric", "symmetric")
+                         if re.search(rf"\b{word}\b", composition, re.I)), "")
+        if movement == "diagonal" and re.search(r"\basymmetric\b", composition, re.I):
+            movement = "asymmetric diagonal"
+        movement = movement or fallback(composition)
+    mass_match = re.search(rf"\b(?:visual|primary|dominant|large|main)\s+mass\b[^.;]*?\b({location})\b|"
+                           rf"\b({location})[- ]heavy\b[^.;]*?\b(?:mass|foreground)\b", composition + "; " + focal, re.I)
+    mass = place(mass_match.group(1) or mass_match.group(2)) if mass_match else ""
+    focus = place(focal) or ("off-center" if re.search(r"\boff[- ]cent(?:er|re)\b", focal, re.I)
+                             else "central" if re.search(r"\bcentral\b", focal, re.I) else fallback(focal))
+    depth_place = re.search(rf"\b(?:reced\w*|soft\w*|small\w*|far\w*)\b[^.;]*?\b(?:toward|to|on)?\s*(?:the\s+)?({location})\b",
+                            depth, re.I)
+    if depth_place:
+        depth_cue = f"recedes {place(depth_place.group(1))}"
+    elif re.search(r"\bforeground\b.*\bbackground\b", depth, re.I):
+        depth_cue = "foreground receding background" if re.search(r"\breced\w*\b", depth, re.I) else "foreground→background"
+    else:
+        depth_cue = next((word for word in ("receding", "layered", "shallow")
+                          if re.search(rf"\b{word}\b", depth, re.I)), "") or fallback(depth)
+    edge = next((word for word in ("open", "framed", "frame", "softened", "soft", "darkened", "edge-weighted", "broken", "irregular")
+                 if re.search(rf"\b{word}\b", perimeter, re.I)), "") or fallback(perimeter)
+    if re.search(r"\birregular\b", perimeter, re.I) and re.search(r"\bbroken\b", perimeter, re.I):
+        edge = "irregular broken frame" if re.search(r"\bframe\b", perimeter, re.I) else "irregular broken"
+    elif edge == "broken" and re.search(r"\bouter\b", perimeter, re.I):
+        edge = "broken outer"
+    title = str(design.get("title_safe_region_strategy") or "")
+    programme = str(design.get("programme_safe_region_strategy") or "")
+    return "; ".join(part for part in (
+        f"Flow {movement}" if movement else "",
+        f"Mass {mass}" if mass else "",
+        f"Focal {focus}" if focus else "",
+        f"Depth {depth_cue}" if depth_cue else "",
+        f"Perimeter {edge}" if edge else "",
+        f"Title quiet {place(title) or fallback(title)}" if title else "",
+        f"Programme quiet {place(programme) or fallback(programme)}" if programme else "",
+    ) if part) + "."
 
 
 def retry_strength_level(attempt: int) -> str:

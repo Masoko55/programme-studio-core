@@ -529,6 +529,30 @@ def _direction_motif(spec: CandidateSpec) -> str:
     return " ".join(source.split()[:35]).rstrip(".!? ")
 
 
+def _sdxl_motif_cue(motif: str, budget: int, *, structured: bool) -> str:
+    """Keep explicitly supplied motif topology when short CLIP-G needs compression."""
+    topology = [match.group(0).lower() for match in re.finditer(
+        r"\b(?:tiny|small|large|dominant|subtle|secondary|distributed|repeated|scattered|"
+        r"peripheral|central)\b", motif, re.I)] if structured else []
+    topology = list(dict.fromkeys(topology))
+    core = re.sub(r"\b(?:and|as|with)$", "", _first_words(
+        motif, max(1, budget - bool(topology))).rstrip(", "), flags=re.I).rstrip()
+    missing = [word for word in topology if word not in core.casefold().split()]
+    return _join_sections(core, "-".join(missing)) if missing else core
+
+
+def _sdxl_subject_cue(subject: str, budget: int) -> str:
+    """Retain the supplied subject noun when a tight budget cuts its preamble."""
+    clause = re.split(r"[.!?]", subject, maxsplit=1)[0]
+    words = clause.split()
+    if budget <= 3:
+        background = next((index for index, word in enumerate(words)
+                           if word.strip(",;:").casefold() in {"background", "backdrop"}), None)
+        if background is not None:
+            return " ".join(words[max(0, background - budget + 1):background + 1])
+    return _first_words(clause, budget)
+
+
 def _motif_policy_instruction(spec: CandidateSpec) -> str:
     if spec.visual_design.get("motif_literalization_policy") != "motif_only":
         return ""
@@ -875,7 +899,7 @@ def compile_candidate_prompt(spec: CandidateSpec, attempt: int, reason: str = ""
     treatment = spec.visual_design["theme_reference_treatment"]
     palette = _palette(spec)
     composition = _composition(spec)
-    correction = _CORRECTIONS.get(category, "")
+    correction = "" if category == "VISION_UNAVAILABLE" else _CORRECTIONS.get(category, "")
     if category == "SUBJECT_DRIFT" and _abstract_background_subject_retry(spec):
         correction = _abstract_subject_correction(spec)
     if category == "PALETTE_OFF":
@@ -1085,7 +1109,7 @@ def compile_layer_prompt(spec: CandidateSpec, layer: LayerSpec, attempt: int,
     if design.get("characters_prohibited"):
         global_safety += " No depicted humanoid or costumed figure."
     correction = (f"Correction: {_first_words(_runtime_correction(runtime_retry_category(reason), compiled.retry_stage), 18)}."
-                  if attempt > 1 else "")
+                  if attempt > 1 and failure_category(reason) != "VISION_UNAVAILABLE" else "")
     sections = (*foundation, *identity, *finish, correction)
     positive = _background_only(_join_sections(*sections, global_safety), spec)
     def layer_coverage(channels: dict[str, str]) -> dict[str, list[str]]:
@@ -1107,12 +1131,15 @@ def compile_layer_prompt(spec: CandidateSpec, layer: LayerSpec, attempt: int,
                            finish[1] if finish else "")
     if spec.engine_id == "sdxl-1-0":
         spatial = _sdxl_spatial_contract(spec)
+        structured_motif = bool(design["visual_semantics"]["motif_descriptors"] or
+                                design["visual_semantics"]["motif_structure_description"])
         subject_words, palette_words, motif_words, treatment_words, correction_words = 7, 18, 5, 5, 5
         def required() -> str:
             return _join_sections(
-                f"Subject: {_first_words(subject, subject_words)}.",
+                f"Subject: {_sdxl_subject_cue(subject, subject_words)}.",
                 f"Palette: {_first_words(palette, palette_words)}.", spatial,
-                f"Motif: {_first_words(_direction_motif(spec), motif_words)}." if identity else "",
+                f"Motif: {_sdxl_motif_cue(_direction_motif(spec), motif_words, structured=structured_motif)}."
+                if identity else "",
                 f"Treatment: {_first_words(treatment, treatment_words)}." if identity and treatment else "",
                 _motif_policy_instruction(spec) if identity else "",
                 f"Correction: {_first_words(correction.removeprefix('Correction: '), correction_words)}."
@@ -1197,7 +1224,8 @@ def _spatial_instruction(design: dict) -> str:
         (r"\b(?:panoramic|wide[- ]angle)\b", "panoramic viewpoint"),
         (r"\b(?:low[- ]angle|looking up)\b", "low viewpoint"),
         (r"\b(?:aerial|bird.?s[- ]eye)\b", "aerial viewpoint"),
-        (r"\b(?:oblique|frontal)\b", "oblique viewpoint"),
+        (r"\boblique\b", "oblique viewpoint"),
+        (r"\bfrontal\b", "frontal viewpoint"),
         (r"(?<!off-)(?<!off )\b(?:center|centre|central)\b", "central focal placement"),
         (r"\b(?:left|right|off[- ]cent(?:er|re))\b", "off-centre focal placement"),
         (r"\bdiagonal\b", "diagonal flow"),
@@ -1253,9 +1281,24 @@ def _sdxl_spatial_signature(spec: CandidateSpec, words: int = 3, *, terse: bool 
     if terse:
         values = {key: compact(design[key], key, 2).replace(" ", "-")
                   for _, key in fields if design.get(key) and compact(design[key], key, 2)}
+        contract = _sdxl_spatial_contract(spec)
+        def contract_value(label: str) -> str:
+            match = re.search(rf"(?:^|; )\b{label}\s+([^;.]+)", contract, re.I)
+            return match.group(1).strip().replace(" ", "-") if match else ""
+        flow = contract_value("Flow")
+        if flow and flow.casefold() not in values.get("composition_strategy", "").casefold():
+            values["composition_strategy"] = "-".join(filter(None, (
+                values.get("composition_strategy", ""), flow)))
+        for key, label in (("title_safe_region_strategy", "Title quiet"),
+                           ("programme_safe_region_strategy", "Programme quiet")):
+            cue = contract_value(label)
+            if cue and re.search(r"\b(?:top|bottom|upper|lower|left|right|cent(?:er|re))\b", cue, re.I):
+                values[key] = cue
         return _join_sections(
             f"composition-{values['composition_strategy']};" if values.get("composition_strategy") else "",
+            f"mass-{contract_value('Mass')};" if contract_value("Mass") else "",
             f"focal-{values['focal_strategy']};" if values.get("focal_strategy") else "",
+            f"viewpoint-{contract_value('Viewpoint')};" if contract_value("Viewpoint") else "",
             f"depth-{values['depth_strategy']};" if values.get("depth_strategy") else "",
             f"perimeter-{values['border_or_perimeter_strategy']};" if values.get("border_or_perimeter_strategy") else "",
             (f"quiet-{values.get('title_safe_region_strategy', '')}/"
@@ -1269,12 +1312,22 @@ def _sdxl_spatial_signature(spec: CandidateSpec, words: int = 3, *, terse: bool 
 def _sdxl_spatial_contract(spec: CandidateSpec) -> str:
     """Compress supplied spatial strategies while retaining their relationships."""
     design = spec.visual_design
-    location = r"(?:upper|top|lower|bottom)[- ](?:left|right|cent(?:er|re))|(?:left|right|(?<!off-)cent(?:er|re))"
+    location = (r"(?:upper|top|lower|bottom)[- ](?:left|right|cent(?:er|re))|"
+                r"(?:left|right)[- ](?:upper|top|lower|bottom)|"
+                r"(?:upper|top|lower|bottom|left|right|(?<!off-)cent(?:er|re)|centrally)")
 
     def place(text: str) -> str:
         match = re.search(rf"\b({location})\b", text, re.I)
-        return (match.group(1).lower().replace("top", "upper").replace("bottom", "lower")
-                .replace("-", " ")) if match else ""
+        if not match:
+            return ""
+        value = match.group(1).lower().replace("-", " ")
+        value = re.sub(r"\bcentrally\b", "centre", value)
+        parts = value.split()
+        if len(parts) == 2:
+            parts = ["upper" if part == "top" else "lower" if part == "bottom" else part for part in parts]
+            if parts[0] in {"left", "right"}:
+                parts.reverse()
+        return " ".join(parts)
 
     def fallback(text: str, count: int = 3) -> str:
         safe = _background_only(text, spec)
@@ -1293,14 +1346,17 @@ def _sdxl_spatial_contract(spec: CandidateSpec) -> str:
         if re.search(r"\bdiagonal\b", composition, re.I):
             movement = f"diagonal {movement}"
     else:
-        movement = next((word for word in ("diagonal", "horizontal", "vertical", "radial", "asymmetric", "symmetric")
-                         if re.search(rf"\b{word}\b", composition, re.I)), "")
+        movement = next((word for word in ("diagonal", "horizontal", "vertical", "radial", "diverging", "asymmetric", "symmetric")
+                         if re.search(rf"\b{word}s?\b", composition, re.I)), "")
         if movement == "diagonal" and re.search(r"\basymmetric\b", composition, re.I):
             movement = "asymmetric diagonal"
         movement = movement or fallback(composition)
     mass_match = re.search(rf"\b(?:visual|primary|dominant|large|main)\s+mass\b[^.;]*?\b({location})\b|"
-                           rf"\b({location})[- ]heavy\b[^.;]*?\b(?:mass|foreground)\b", composition + "; " + focal, re.I)
-    mass = place(mass_match.group(1) or mass_match.group(2)) if mass_match else ""
+                           rf"\b({location})[- ]heavy\b[^.;]*?\b(?:mass|foreground)\b|"
+                           rf"\bmass\s+distribution\b[^.;]*?\b({location})[- ]heavy\b|"
+                           rf"\b({location})\s+focal\s+mass\b",
+                           composition + "; " + focal, re.I)
+    mass = place(next((group for group in mass_match.groups() if group), "")) if mass_match else ""
     focus = place(focal) or ("off-center" if re.search(r"\boff[- ]cent(?:er|re)\b", focal, re.I)
                              else "central" if re.search(r"\bcentral\b", focal, re.I) else fallback(focal))
     depth_place = re.search(rf"\b(?:reced\w*|soft\w*|small\w*|far\w*)\b[^.;]*?\b(?:toward|to|on)?\s*(?:the\s+)?({location})\b",
@@ -1320,10 +1376,14 @@ def _sdxl_spatial_contract(spec: CandidateSpec) -> str:
         edge = "broken outer"
     title = str(design.get("title_safe_region_strategy") or "")
     programme = str(design.get("programme_safe_region_strategy") or "")
+    viewpoint_source = " ".join((composition, focal, depth))
+    viewpoint = next((word for word in ("frontal", "oblique", "aerial", "low-angle", "first-person")
+                      if re.search(rf"\b{word}\b", viewpoint_source, re.I)), "")
     return "; ".join(part for part in (
         f"Flow {movement}" if movement else "",
         f"Mass {mass}" if mass else "",
         f"Focal {focus}" if focus else "",
+        f"Viewpoint {viewpoint}" if viewpoint else "",
         f"Depth {depth_cue}" if depth_cue else "",
         f"Perimeter {edge}" if edge else "",
         f"Title quiet {place(title) or fallback(title)}" if title else "",
@@ -1519,7 +1579,7 @@ def _concise_runtime_prompt(compiled: CompiledPrompt, spec: CandidateSpec,
     strength = retry_strength_level(attempt)
     retry_category = runtime_retry_category(reason)
     full_correction = (_runtime_correction(retry_category, compiled.retry_stage)
-                       if attempt > 1 else "")
+                       if attempt > 1 and failure_category(reason) != "VISION_UNAVAILABLE" else "")
     role_correction = (_sdxl_palette_role_retry(spec, retry_category, compiled.retry_stage)
                        if full_correction else "")
     if role_correction:

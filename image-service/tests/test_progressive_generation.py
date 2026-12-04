@@ -20,7 +20,8 @@ from app.services.image_execution import execute_image_job
 from app.schemas.image_job_state import ImageJobState, ImageOutputRecord
 from app.services.job_persistence import persist_image_job_state
 from app.services.layer_plan import build_layer_plan, validation_design
-from app.services.prompt_compiler import _sdxl_spatial_contract, compile_layer_prompt
+from app.services.prompt_compiler import (_sdxl_spatial_contract, _spatial_instruction,
+                                          compile_candidate_prompt, compile_layer_prompt)
 from tests.test_candidate_spec_compiler import CASES, document_for
 from tests.test_candidate_retry_integration import document
 
@@ -759,6 +760,137 @@ class ProgressiveGenerationTests(unittest.TestCase):
         self.assertLessEqual(len(active.split()), 60)
         self.assertNotIn("heading", active)
         self.assertNotIn("information", active)
+
+    def test_short_spatial_labels_and_viewpoint_reach_sdxl_workflow(self):
+        source = document_for(CASES[1])
+        cases = (
+            ("A", "Diverging Energy Waves", "Dynamic Central Form", "Receding Spatial Layers",
+             "Abstract Edge Patterns", "Top Calm Area", "Bottom Calm Area",
+             ("diverging", "focal central", "title quiet top", "programme quiet bottom")),
+            ("B", "Asymmetric Cluster with Diagonals", "Upper Left Focal Mass", "receding",
+             "Open Perimeter with Textured Edge", "Bottom Calm Area", "Right Calm Area",
+             ("diagonal", "mass upper left", "focal upper left", "perimeter open",
+              "title quiet bottom", "programme quiet right")),
+            ("C", "asymmetric cluster with active right side and frontal viewpoint",
+             "lower right focal point", "receding layers", "framed perimeter",
+             "top calm region", "bottom calm region",
+             ("focal lower right", "viewpoint frontal", "perimeter framed",
+              "title quiet top", "programme quiet bottom")),
+        )
+        source["directions"] = [{"direction": {**source["directions"][0]["direction"],
+            "direction_id": direction_id, "composition_strategy": composition,
+            "focal_strategy": focal, "depth_strategy": depth,
+            "border_or_perimeter_strategy": perimeter,
+            "title_safe_region_strategy": title,
+            "programme_safe_region_strategy": programme}}
+            for direction_id, composition, focal, depth, perimeter, title, programme, _ in cases]
+        normal_expected = {
+            "A": ("diverging", "focal central", "quiet top/bottom"),
+            "B": ("diagonal", "focal upper left", "perimeter open", "quiet bottom/right"),
+            "C": ("focal lower right", "viewpoint frontal", "perimeter framed", "quiet top/bottom"),
+        }
+        for direction_id, *_fields, expected in cases:
+            spec = build_candidate_spec(source, "sdxl-1-0", direction_id)
+            normal = compile_candidate_prompt(spec, 1, concise=True)
+            normal_workflow = build_workflow("sdxl-1-0", normal.positive, normal.negative,
+                                             123, "test/short-spatial-normal", compiled_prompt=normal)
+            normal_text_g = " ".join(normal_workflow["16"]["inputs"][key]
+                                     for key in ("text_l", "text_g")).casefold().replace("-", " ")
+            for cue in normal_expected[direction_id]:
+                self.assertIn(cue, normal_text_g)
+            for layer in build_layer_plan(spec).layers:
+                compiled = compile_layer_prompt(spec, layer, 1)
+                workflow = build_workflow("sdxl-1-0", compiled.positive, compiled.negative,
+                                          123, "test/short-spatial", compiled_prompt=compiled)
+                text_g = workflow["16"]["inputs"]["text_g"].casefold()
+                self.assertLessEqual(len(text_g.split()), 60)
+                for cue in expected:
+                    self.assertIn(cue, text_g)
+        self.assertIn("frontal viewpoint", _spatial_instruction({
+            "composition_strategy": "frontal viewpoint", "focal_strategy": "",
+            "depth_strategy": ""}))
+        self.assertNotIn("oblique viewpoint", _spatial_instruction({
+            "composition_strategy": "frontal viewpoint", "focal_strategy": "",
+            "depth_strategy": ""}))
+
+    def test_vision_unavailable_retries_preserve_sdxl_semantic_conditioning(self):
+        source = document_for(CASES[1])
+        source["directions"][0]["direction"].update(
+            composition_strategy="diagonal flow from lower-left toward upper-right",
+            focal_strategy="upper-left focal point with frontal viewpoint",
+            depth_strategy="foreground recedes toward the right",
+            border_or_perimeter_strategy="open perimeter",
+            title_safe_region_strategy="quiet top area",
+            programme_safe_region_strategy="quiet bottom area")
+        spec = build_candidate_spec(source, "sdxl-1-0", "B")
+        layer = build_layer_plan(spec).layers[1]
+        initial = compile_layer_prompt(spec, layer, 1)
+        unavailable = compile_layer_prompt(spec, layer, 2, "VISION_UNAVAILABLE: Vision check unavailable: ValueError")
+        for field in ("positive", "clip_l", "clip_g", "negative"):
+            self.assertEqual(getattr(unavailable, field), getattr(initial, field), field)
+        self.assertEqual(unavailable.spec_sha256, initial.spec_sha256)
+        self.assertEqual(unavailable.failure_category, "GENERATION_FAILURE")
+        workflow = build_workflow("sdxl-1-0", unavailable.positive, unavailable.negative,
+                                  123, "test/vision-unavailable", compiled_prompt=unavailable)
+        self.assertEqual(workflow["16"]["inputs"]["text_g"], initial.clip_g)
+        palette = compile_layer_prompt(spec, layer, 4, "PALETTE_ROLE_DRIFT",
+                                       failure_history={"counts": {"VISION_UNAVAILABLE": 2}})
+        self.assertEqual(palette.spec_sha256, initial.spec_sha256)
+        for cue in ("lower left→upper right", "focal upper left", "viewpoint frontal",
+                    "depth recedes right", "perimeter open", "title quiet top",
+                    "programme quiet bottom"):
+            self.assertIn(cue, palette.clip_g.casefold())
+
+    def test_explicit_motif_topology_survives_progressive_sdxl_conditioning(self):
+        for motif, treatment, identity_cue in (
+            ("wing-like geometric motifs, small and distributed as secondary accents",
+             "Wing-like geometry stays in the background pattern", "wing-like"),
+            ("circular mechanical energy details, distributed as small secondary background accents",
+             "Circular shapes stay part of the background pattern", "mechanical"),
+        ):
+            with self.subTest(motif=motif):
+                source = document_for(CASES[1])
+                source["brief"].update(
+                    background_inspiration="Abstract geometric background",
+                    visual_semantics={"motif_descriptors": [motif]},
+                    theme_reference_treatment=treatment,
+                    grill_me_context={"reference_detected": True, "reference_name": "Masked Hero",
+                                      "generation_constraints": ["No characters"]},
+                )
+                spec = build_candidate_spec(source, "sdxl-1-0", "B")
+                identity = compile_layer_prompt(spec, build_layer_plan(spec).layers[1], 1)
+                workflow = build_workflow("sdxl-1-0", identity.positive, identity.negative,
+                                          123, "test/motif-topology", compiled_prompt=identity)
+                text_g = workflow["16"]["inputs"]["text_g"].casefold()
+                for cue in (identity_cue, "small", "distributed", "secondary"):
+                    self.assertIn(cue, text_g)
+                self.assertNotIn("masked hero", text_g)
+                self.assertIn("literal masked hero", identity.negative.casefold())
+                self.assertLessEqual(len(text_g.split()), 60)
+
+    def test_tight_sdxl_budget_keeps_source_subject_noun_phrase(self):
+        source = document_for(CASES[1])
+        source["brief"].update(
+            background_inspiration=("A red and gold futuristic abstract birthday background with "
+                                    "geometric mechanical shapes and circular energy patterns"),
+            primary_colour="red", secondary_colour="gold",
+            visual_semantics={"motif_descriptors": ["geometric mechanical shapes",
+                                                    "circular energy patterns"]},
+            grill_me_context={"generation_constraints": ["No characters"]},
+        )
+        source["directions"][0]["direction"].update(
+            composition_strategy="asymmetric horizontal flow with visual mass left-heavy",
+            focal_strategy="upper right focal point with frontal viewpoint",
+            depth_strategy="shallow layered depth", border_or_perimeter_strategy="open perimeter",
+            title_safe_region_strategy="quiet left side", programme_safe_region_strategy="quiet lower area")
+        spec = build_candidate_spec(source, "sdxl-1-0", "B")
+        compiled = compile_layer_prompt(spec, build_layer_plan(spec).layers[1], 1)
+        text_g = compiled.clip_g.casefold()
+        self.assertIn("abstract birthday background", text_g)
+        self.assertIn("primary red", text_g)
+        self.assertIn("secondary gold", text_g)
+        self.assertIn("viewpoint frontal", text_g)
+        self.assertLessEqual(len(text_g.split()), 60)
 
     def test_sdxl_verbose_direction_fallback_keeps_late_spatial_cues_and_character_safety(self):
         source = document_for(CASES[0])

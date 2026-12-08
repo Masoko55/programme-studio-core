@@ -2429,7 +2429,8 @@ def _palette_role_metrics(primary_name: str | None, secondary_name: str | None,
                           counts: dict, total: int, relationship: str | None,
                           mode: str | None, palette: list[dict] | None,
                           relationship_source: str | None = None,
-                          chromatic_mass: dict[str, float] | None = None) -> dict:
+                          chromatic_mass: dict[str, float] | None = None,
+                          secondary_structure: dict | None = None) -> dict:
     """Check declared colour roles separately from family membership."""
     phrase = str(relationship or "").casefold()
     roles = [str(item.get("role") or "").casefold() for item in (palette or []) if isinstance(item, dict)]
@@ -2466,6 +2467,14 @@ def _palette_role_metrics(primary_name: str | None, secondary_name: str | None,
     )
     primary_minimum = (.12 if two_chromatic and mode in {None, "dominant"} else MIN_PRIMARY_COLOUR_RATIO)
     presence = secondary_ratio is None or secondary_ratio >= secondary_minimum
+    structured_presence = bool(
+        not presence and flexible_default_two_chromatic and secondary_ratio is not None
+        and secondary_ratio >= .012 and secondary_structure
+        and secondary_structure["occupied_tiles"] >= 24
+        and secondary_structure["largest_region_ratio"] >= .0015
+        and secondary_structure["luminance_delta"] >= 20
+    )
+    presence = presence or structured_presence
     dominance = (True if relation in {"FLEXIBLE", "MONOCHROMATIC"} or primary_ratio is None or secondary_ratio is None else
                  abs(primary_ratio - secondary_ratio) <= .20 if relation == "BALANCED" else
                  secondary_ratio >= primary_ratio + MIN_PRIMARY_DOMINANCE_MARGIN if relation == "SECONDARY_DOMINANT" else
@@ -2490,6 +2499,7 @@ def _palette_role_metrics(primary_name: str | None, secondary_name: str | None,
                "primary_role": primary_role,
                "primary_secondary_ratio": (primary_ratio / secondary_ratio if secondary_ratio else None),
                "secondary_presence": presence, "dominance_relationship": relation,
+               "secondary_presence_by_structure": structured_presence,
                "dominance_relationship_passed": dominance, "secondary_role": secondary_role,
                "secondary_minimum": secondary_minimum,
                "primary_minimum": primary_minimum,
@@ -2784,6 +2794,7 @@ def validate_palette(
         int,
     ] = {}
     chromatic_mass = dict.fromkeys(requested_counts, 0.0)
+    family_masks = {name: np.zeros(total, dtype=np.uint8) for name in requested_counts}
 
     off_palette_count = 0
     incidental_neutral_count = 0
@@ -2875,6 +2886,7 @@ def validate_palette(
             off_palette_named_counts[tonal_name] = off_palette_named_counts.get(tonal_name, 0) + 1
             continue
         requested_counts[family] = requested_counts.get(family, 0) + 1
+        family_masks[family][index] = 1
         if family in requested_target_names:
             confirmed_requested_mask[index] = 1
         chromatic_mass[family] = chromatic_mass.get(family, 0.0) + chroma
@@ -2913,6 +2925,7 @@ def validate_palette(
         if (bounded_adjacent_total and (region in touching_regions or high_chroma_derivative) and
                 rendering_regions[region, cv2.CC_STAT_AREA] / total <= .035):
             requested_counts[family] += 1
+            family_masks[family][index] = 1
             chromatic_mass[family] += float(np.linalg.norm(lab_pixels[index, 1:]))
             tonal_name = _nearest_named_colour(rgb_pixels[index])
             accepted_tonal_counts[tonal_name] = accepted_tonal_counts.get(tonal_name, 0) + 1
@@ -2950,6 +2963,7 @@ def validate_palette(
             off_palette_count -= 1
             unrelated_chromatic_mask[index] = 0
             requested_counts[family] = requested_counts.get(family, 0) + 1
+            family_masks[family][index] = 1
             chromatic_mass[family] = chromatic_mass.get(family, 0.0) + float(np.linalg.norm(lab_pixels[index, 1:]))
             accepted_tonal_counts[tonal_name] = accepted_tonal_counts.get(tonal_name, 0) + 1
             off_palette_named_counts[tonal_name] -= 1
@@ -2976,6 +2990,18 @@ def validate_palette(
     requested_chromatic_ratio = sum(
         requested_counts.get(target["name"], 0) for target in requested_targets
     ) / total
+    secondary_mask = family_masks.get(secondary_name, np.zeros(total, dtype=np.uint8)).reshape(176, 128)
+    primary_mask = family_masks.get(primary_name, np.zeros(total, dtype=np.uint8))
+    _, _, secondary_regions, _ = cv2.connectedComponentsWithStats(secondary_mask, 8)
+    secondary_structure = {
+        "occupied_tiles": sum(np.count_nonzero(secondary_mask[y:y + 22, x:x + 16]) >= 2
+                              for y in range(0, 176, 22) for x in range(0, 128, 16)),
+        "largest_region_ratio": (float(np.max(secondary_regions[1:, cv2.CC_STAT_AREA])) / total
+                                 if len(secondary_regions) > 1 else 0.0),
+        "luminance_delta": (abs(float(np.mean(lab_pixels[secondary_mask.flat != 0, 0])) -
+                                float(np.mean(lab_pixels[primary_mask != 0, 0])))
+                            if np.any(secondary_mask) and np.any(primary_mask) else 0.0),
+    }
     unrequested_chromatic_ratio = unrelated_hue_count / total
     off_palette_ratio = (
         (off_palette_count if exclusive_palette else unrelated_hue_count) / total
@@ -2998,6 +3024,7 @@ def validate_palette(
         "tonal_derivative_ratio": tonal_derivative_count / total,
         "primary_presence_ratio": requested_counts.get(primary_name, 0) / total,
         "secondary_presence_ratio": requested_counts.get(secondary_name, 0) / total,
+        "secondary_structure": secondary_structure,
     }
 
     breakdown = {
@@ -3085,9 +3112,21 @@ def validate_palette(
         }
         raise error
 
+    primary_ratio = requested_counts.get(primary_name, 0) / total
+    secondary_ratio = requested_counts.get(secondary_name, 0) / total
+    primary_mean_chroma = (chromatic_mass.get(primary_name, 0.0) /
+                           requested_counts[primary_name] if requested_counts.get(primary_name) else 0.0)
+    secondary_mean_chroma = (chromatic_mass.get(secondary_name, 0.0) /
+                             requested_counts[secondary_name] if requested_counts.get(secondary_name) else 0.0)
+    pale_secondary_quiet_space = (
+        primary_ratio >= .20 and secondary_ratio >= .08
+        and requested_chromatic_ratio >= .35 and structural_neutral_ratio <= .65
+        and primary_mean_chroma > 0 and secondary_mean_chroma <= primary_mean_chroma * .75
+        and chromatic_mass.get(primary_name, 0.0) >= chromatic_mass.get(secondary_name, 0.0) * 1.2
+    )
     if (mode not in {"strict", "monochrome", "achromatic"} and not exclusive_palette
             and len(requested_targets) == 2 and not requested_neutrals
-            and requested_chromatic_ratio < .60):
+            and requested_chromatic_ratio < .60 and not pale_secondary_quiet_space):
         error = ValueError("PALETTE_ROLE_DRIFT: requested colour families do not dominate the visual mass")
         error.palette_metrics = {"off_palette_ratio": off_palette_ratio, **perceptual_metrics,
                                  "requested_colour_family_counts": requested_counts,
@@ -3097,7 +3136,7 @@ def validate_palette(
     try:
         role_metrics = _palette_role_metrics(primary_name, secondary_name, requested_counts,
                                               total, relationship, mode, palette, relationship_source,
-                                              chromatic_mass)
+                                              chromatic_mass, secondary_structure)
     except ValueError as error:
         error.palette_metrics = {"off_palette_ratio": off_palette_ratio, **perceptual_metrics,
                                  **getattr(error, "palette_metrics", {}), "palette_mode": mode or "dominant"}

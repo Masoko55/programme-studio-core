@@ -3,7 +3,7 @@
 import unittest
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageDraw
 
 from app.services.background_policy import NAMED_COLOURS, _palette_role_metrics, validate_palette
 
@@ -35,6 +35,35 @@ def patterned_rendering(tone):
 
 
 class PaletteTonalFamilyTests(unittest.TestCase):
+    def test_distributed_high_contrast_secondary_linework_is_visible(self):
+        image = Image.new("RGB", (128, 176), NAMED_COLOURS["blue"])
+        draw = ImageDraw.Draw(image)
+        for offset in (0, 35, 70):
+            draw.line((0, 32 + offset, 127, 100 + offset), fill=NAMED_COLOURS["cyan"], width=1)
+        result = validate_palette(image, "blue", "cyan", mode="dominant",
+                                  relationship_source="default", quality_result={})
+        self.assertLess(result["secondary_ratio"], .04)
+        self.assertTrue(result["secondary_presence"])
+
+        scattered = np.asarray(Image.new("RGB", (128, 176), NAMED_COLOURS["blue"])).copy()
+        random = np.random.default_rng(7)
+        indexes = random.choice(128 * 176, 450, replace=False)
+        scattered.reshape(-1, 3)[indexes] = NAMED_COLOURS["cyan"]
+        with self.assertRaisesRegex(ValueError, "PALETTE_ROLE_DRIFT"):
+            validate_palette(Image.fromarray(scattered), "blue", "cyan", mode="dominant",
+                             relationship_source="default", quality_result={})
+
+    def test_pale_secondary_and_quiet_neutral_space_preserve_palette_roles(self):
+        image = blocks(*(["green"] * 35 + ["cream"] * 15 + ["white"] * 50))
+        result = validate_palette(image, "green", "cream", mode="dominant",
+                                  relationship_source="default", quality_result={})
+        self.assertLess(result["requested_chromatic_ratio"], .60)
+        self.assertGreater(result["primary_chromatic_mass"], result["secondary_chromatic_mass"])
+        with self.assertRaisesRegex(ValueError, "PALETTE_ROLE_DRIFT"):
+            validate_palette(blocks(*(["green"] * 12 + ["cream"] * 4 + ["white"] * 84)),
+                             "green", "cream", mode="dominant",
+                             relationship_source="default", quality_result={})
+
     def test_fragmented_bright_green_derivative_keeps_green_family(self):
         pixels = np.asarray(blocks("green", "green", "purple", "purple")).copy()
         for x in range(3, 62, 8):

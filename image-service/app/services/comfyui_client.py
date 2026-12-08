@@ -3502,6 +3502,9 @@ class ComfyUIClient:
         chain_seed_before: int | None = None,
         working_directory: Path | None = None,
         fresh_canvas: bool = False,
+        replay_expected_sha256: str | None = None,
+        replay_workflow_sha256: str | None = None,
+        replay_validation: dict | None = None,
     ) -> dict:
         workflow_name(
             engine_id
@@ -3509,6 +3512,11 @@ class ComfyUIClient:
 
         if layer is not None and working_directory is None:
             raise ValueError("Progressive generation requires an ephemeral working directory")
+        if replay_expected_sha256 is not None and (
+                layer is None or not fresh_canvas or replay_workflow_sha256 is None
+                or not isinstance(replay_validation, dict)
+                or replay_validation.get("decision") != "accepted"):
+            raise CandidateInvariantError("Accepted layer replay evidence is incomplete")
 
         if (
             direction_id
@@ -3659,6 +3667,9 @@ class ComfyUIClient:
                 )
             ).hexdigest()
         )
+
+        if replay_expected_sha256 is not None and fingerprint != replay_workflow_sha256:
+            raise CandidateInvariantError("Accepted layer workflow changed before replay")
 
         self._verify_frozen_workflow(previous, retrying_candidate, fingerprint)
 
@@ -3834,6 +3845,19 @@ class ComfyUIClient:
             history, workflow, record, record_path, image_path,
         )
         record["generated_output_sha256"] = hashlib.sha256(candidate_path.read_bytes()).hexdigest()
+
+        if replay_expected_sha256 is not None:
+            if record["generated_output_sha256"] != replay_expected_sha256:
+                candidate_path.unlink(missing_ok=True)
+                raise CandidateInvariantError("Accepted layer replay changed pixels")
+            candidate_path.replace(image_path)
+            record.update(replay_validation, validation=replay_validation,
+                          final_validation=replay_validation, sha256=replay_expected_sha256,
+                          status="complete", error=None, rejection_reason=None,
+                          output_path=None, remote_image=descriptor)
+            record["reproducibility_manifest"] = build_reproducibility_manifest(record)
+            write_json(record_path, record)
+            return {**record, "reused": False, "working_image_path": str(image_path)}
 
         validation, raw_validation, palette_normalized, raw_palette_error = (
             self._validate_downloaded_candidate(

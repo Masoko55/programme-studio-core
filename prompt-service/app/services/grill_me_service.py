@@ -742,6 +742,14 @@ def _semantic_questions(
     return questions
 
 
+def _confirmation_question() -> GrillMeQuestion:
+    return _question(
+        "visual_direction_confirmation",
+        "The complete brief needs one final visual-direction confirmation.",
+        "I have the background direction you described. Should I keep it exactly that way, or is there one visual detail you want to stand out more?",
+    )
+
+
 def _asset_placement_question(
     asset_type: str,
 ) -> GrillMeQuestion:
@@ -903,6 +911,9 @@ def evaluate_session(
 
     questions.extend(_asset_questions(session, existing_fields))
 
+    if not questions and not session.semantic_clarification_completed:
+        questions.append(_confirmation_question())
+
     return questions
 
 
@@ -975,6 +986,7 @@ def create_session_from_form(
             ),
             status="reviewing",
             answers=answers,
+            semantic_clarification_completed=False,
         )
     )
 
@@ -1017,6 +1029,10 @@ def apply_clarifications(
         .keys()
     )
 
+    confirmation = values.get("visual_direction_confirmation")
+    real_values = {key: value for key, value in values.items()
+                   if key != "visual_direction_confirmation"}
+
     protected = {
         "timezone",
         "accessibility_preferences",
@@ -1025,7 +1041,7 @@ def apply_clarifications(
     invalid = [
         key
         for key
-        in values
+        in real_values
         if (
             key
             not in allowed
@@ -1042,13 +1058,19 @@ def apply_clarifications(
             )
         )
 
+    if confirmation is not None or real_values:
+        session.semantic_clarification_completed = True
+
+    if not real_values:
+        return _refresh_status(session)
+
     current = (
         session.answers
         .model_dump()
     )
 
     for key, value in (
-        values.items()
+        real_values.items()
     ):
         cleaned = _clean_string(value)
         if key == "theme_reference_treatment" and current.get(key):
@@ -1255,6 +1277,9 @@ def freeze_for_generation(
             session
         )
     )
+
+    if not session.semantic_clarification_completed:
+        raise ValueError("GRILL_ME_INCOMPLETE:visual_direction_confirmation")
 
     if pending:
         fields = [

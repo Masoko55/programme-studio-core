@@ -4,7 +4,7 @@ from unittest.mock import patch
 
 import httpx
 
-from app.schemas.grill_me import GrillMeAnswers, GrillMeSession, ProgrammeItem
+from app.schemas.grill_me import GrillMeAnswers, GrillMeForm, GrillMeSession, ProgrammeItem
 from app.services.creative_direction import (
     background_design_summary,
     background_positive_requirements,
@@ -12,7 +12,8 @@ from app.services.creative_direction import (
     reference_visual_language,
 )
 from app.services.grill_me_semantic import _safe_context, review_creative_context
-from app.services.grill_me_service import apply_clarifications, evaluate_session, freeze_for_generation
+from app.services.grill_me_service import (apply_clarifications, create_session_from_form,
+                                           evaluate_session, freeze_for_generation)
 from app.services.semantic_contract import build_semantic_contract, resolve_palette_relationship
 
 
@@ -755,6 +756,51 @@ class GrillMeBackgroundInspirationTests(unittest.TestCase):
                 "rights_and_consent_confirmed",
             ],
         )
+
+
+class MandatorySemanticInteractionTests(unittest.TestCase):
+    @staticmethod
+    def complete_form():
+        return GrillMeForm(
+            event_type="family celebration", theme="garden gathering", age_group="family",
+            primary_colour="green", secondary_colour="cream",
+            creative_description="A warm, peaceful garden gathering for family.",
+            background_inspiration="Layered foliage around a quiet open centre.",
+            theme_reference_treatment="Soft organic shapes and natural texture.",
+            event_date="2030-01-01", start_time="14:00", title_preference="Welcome",
+            venue="Garden hall", programme=[ProgrammeItem(time="14:00", title="Arrival")],
+            output_language="en",
+        )
+
+    @staticmethod
+    def review(answers):
+        return _safe_context({"clarification_questions": []}, answers)
+
+    def test_complete_brief_requires_one_non_destructive_confirmation(self):
+        saved = {}
+        def save(session):
+            saved["session"] = GrillMeSession.model_validate_json(session.model_dump_json())
+            return session
+        with patch("app.services.grill_me_service.review_creative_context", side_effect=self.review), \
+             patch("app.services.grill_me_service._save", side_effect=save), \
+             patch("app.services.grill_me_service.load_session", side_effect=lambda _id: saved["session"]):
+            session = create_session_from_form(self.complete_form())
+            original = session.answers.model_dump()
+            self.assertEqual([q.field for q in evaluate_session(session)],
+                             ["visual_direction_confirmation"])
+            self.assertEqual(session.status, "clarification_required")
+            with self.assertRaisesRegex(ValueError, "GRILL_ME_INCOMPLETE"):
+                freeze_for_generation(session.session_id, "ABCDEF-123456")
+            clarified = apply_clarifications(session.session_id, {
+                "visual_direction_confirmation": "Keep it exactly as described."})
+            self.assertTrue(clarified.semantic_clarification_completed)
+            self.assertEqual(clarified.answers.model_dump(), original)
+            self.assertEqual(evaluate_session(clarified), [])
+            self.assertEqual(clarified.status, "ready")
+            _, background, _ = freeze_for_generation(session.session_id, "ABCDEF-123456")
+            self.assertNotIn("Keep it exactly as described", json.dumps(background))
+            for field in ("creative_description", "background_inspiration", "theme_reference_treatment"):
+                self.assertEqual(background[field], original[field])
 
 
 if __name__ == "__main__":

@@ -363,6 +363,11 @@ class GrillMeSession(
         default_factory=list
     )
 
+    # Workflow metadata: fresh form-created sessions explicitly start false.
+    # The default preserves compatibility for sessions constructed by older
+    # callers and persisted fixtures that predate this field.
+    semantic_clarification_completed: bool = True
+
     creative_context: dict = Field(
         default_factory=dict
     )

@@ -48,6 +48,10 @@ class FakeClient:
         self.calls.append({"layer": layer.layer_id, "source": source,
                            "source_sha": source_sha, "expected_sha": kwargs["source_image_sha256"],
                            "seed": kwargs["seed_override"], "denoise": layer.denoise,
+                           "compiled_prompt": kwargs["compiled_prompt"].record(),
+                           "sampling_profile": (kwargs["sampling_profile"].record()
+                                                if kwargs["sampling_profile"] is not None else None),
+                           "replay_sha": kwargs.get("replay_expected_sha256"),
                            "execution": kwargs["generation_execution_number"],
                            "scratch": scratch, "source_exists": source.is_file() if source else None,
                            "older_released": not (scratch / f"image-{direction.lower()}.layer-{layer.layer_id - 2}.png").exists()
@@ -78,7 +82,11 @@ class FakeClient:
                   "generation_execution_number": kwargs["generation_execution_number"],
                   "seed": kwargs["seed_override"], "attempt_count": attempt,
                   "output_path": None, "prompt_id": f"prompt-{len(self.calls)}",
-                  "workflow_sha256": "workflow", "reused": False}
+                  "workflow_sha256": hashlib.sha256(b"workflow").hexdigest(), "reused": False,
+                  "compiled_prompt": kwargs["compiled_prompt"].record(),
+                  "sampling_profile": (kwargs["sampling_profile"].record()
+                                       if kwargs["sampling_profile"] is not None else None),
+                  "final_validation": {"decision": "accepted", "sha256": sha}}
         write_json(record_path, record)
         return {**record, "working_image_path": str(image_path)}
 
@@ -180,6 +188,63 @@ class ProgressiveGenerationTests(unittest.TestCase):
         self.assertEqual([call["execution"] for call in resumed.calls], [3, 4, 5, 6])
         self.assertFalse(list(self.directory.glob("image-b.layer-*.png")))
 
+    def test_interrupted_canvas_replays_accepted_historical_seeds(self):
+        self.persist_job()
+        first = FakeClient(self.directory, stop_layer=3)
+        self.assertEqual(self.run_job(first).outputs[0].status, "pending")
+        original_seeds = [call["seed"] for call in first.calls[:2]]
+        self.assertEqual(self.chain_state()["last_accepted_layer_id"], 2)
+        resumed = FakeClient(self.directory)
+        self.assertEqual(self.run_job(resumed).outputs[0].status, "complete")
+        self.assertEqual([call["seed"] for call in resumed.calls[:2]], original_seeds)
+        self.assertEqual([call["compiled_prompt"] for call in resumed.calls[:2]],
+                         [call["compiled_prompt"] for call in first.calls[:2]])
+        self.assertEqual([call["sampling_profile"] for call in resumed.calls[:2]],
+                         [call["sampling_profile"] for call in first.calls[:2]])
+        self.assertEqual([call["replay_sha"] for call in resumed.calls[:2]],
+                         [entry["sha256"] for entry in self.chain_state()["accepted_layers"].values()][:2])
+        self.assertEqual([call["layer"] for call in resumed.calls], [1, 2, 3, 4])
+        self.assertEqual(resumed.calls[1]["expected_sha"], resumed.calls[1]["source_sha"])
+
+    def test_replay_pixel_drift_fails_closed(self):
+        class ChangedPixels(FakeClient):
+            async def generate_image(self, reference, engine, direction, positive, negative, **kwargs):
+                result = await super().generate_image(reference, engine, direction,
+                                                      positive, negative, **kwargs)
+                if kwargs.get("replay_expected_sha256") and kwargs["layer"].layer_id == 1:
+                    path = Path(result["working_image_path"])
+                    Image.new("RGB", (16, 24), (220, 10, 10)).save(path)
+                    result["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+                return result
+
+        with self.assertRaises(ComfyUIError):
+            self.run_chain(FakeClient(self.directory, stop_layer=3))
+        with self.assertRaisesRegex(ComfyUIError, "Replayed accepted layer changed pixels"):
+            self.run_chain(ChangedPixels(self.directory))
+        self.assertFalse((self.directory / "image-b.png").exists())
+
+    def test_replay_failure_never_tries_a_new_foundation_seed(self):
+        with self.assertRaises(ComfyUIError):
+            self.run_chain(FakeClient(self.directory, stop_layer=3))
+        original_seed = self.chain_state()["accepted_layers"]["1"]["seed"]
+        failing = FakeClient(self.directory, fail_layer=1, fail_times=1)
+        with self.assertRaises(ComfyUIError):
+            self.run_chain(failing)
+        self.assertEqual([call["layer"] for call in failing.calls], [1])
+        self.assertEqual(failing.calls[0]["seed"], original_seed)
+
+    def test_corrupt_accepted_replay_history_fails_before_submission(self):
+        with self.assertRaises(ComfyUIError):
+            self.run_chain(FakeClient(self.directory, stop_layer=3))
+        path = self.directory / "image-b.progressive.json"
+        chain = self.chain_state()
+        chain["accepted_layers"]["2"]["sha256"] = "0" * 64
+        write_json(path, chain)
+        resumed = FakeClient(self.directory)
+        with self.assertRaisesRegex(ComfyUIError, "SHA-256 history changed"):
+            self.run_chain(resumed)
+        self.assertEqual(resumed.calls, [])
+
     def test_execute_image_job_does_not_resume_corrupt_progressive_state(self):
         self.persist_job()
         self.assertEqual(self.run_job(FakeClient(self.directory, stop_layer=3)).outputs[0].status,
@@ -197,7 +262,7 @@ class ProgressiveGenerationTests(unittest.TestCase):
             self.run_chain(client)
         chain = self.chain_state()
         self.assertEqual(chain["generation_execution_count"], 1)
-        self.assertEqual(chain["last_accepted_layer_id"], 0)
+        self.assertEqual(chain["last_accepted_layer_id"], 1)
         self.assertEqual(chain["chain_seed"], client.calls[0]["seed"])
         self.assertFalse((self.directory / "image-b.layer-2.json").exists())
         self.assertFalse(client.calls[0]["scratch"].exists())
@@ -478,6 +543,58 @@ class ProgressiveGenerationTests(unittest.TestCase):
         identity = compile_layer_prompt(spec, build_layer_plan(spec).layers[1], 1)
         self.assertNotIn("spiderweb", identity.positive.casefold())
 
+    def test_foundation_and_identity_introduce_structured_requirements_in_order(self):
+        source = document_for(CASES[1])
+        source["brief"].update(background_inspiration="abstract celebration background",
+                               theme_reference_treatment="small repeated circular forms",
+                               visual_semantics={"motif_descriptors": ["small repeated circular forms"],
+                                                 "atmosphere_descriptors": ["warm celebratory"]})
+        source["directions"][0]["direction"].update(
+            composition_strategy="radial composition around a central visual mass",
+            focal_strategy="central focal placement", depth_strategy="layers recede lower right",
+            border_or_perimeter_strategy="open perimeter at right edge",
+            title_safe_region_strategy="quiet upper right area",
+            programme_safe_region_strategy="quiet lower left area")
+        for engine in (settings.engine_1_id, settings.engine_2_id, settings.engine_3_id):
+            with self.subTest(engine=engine):
+                spec = build_candidate_spec(source, engine, "B")
+                layers = build_layer_plan(spec).layers
+                foundation = compile_layer_prompt(spec, layers[0], 1)
+                identity = compile_layer_prompt(spec, layers[1], 1)
+                finish = compile_layer_prompt(spec, layers[2], 1)
+                def active(compiled):
+                    return " ".join(filter(None, (compiled.positive if engine == settings.engine_1_id else "",
+                                                   compiled.clip_l, compiled.clip_g, compiled.t5))).casefold()
+                first, second, third = map(active, (foundation, identity, finish))
+                for cue in ("abstract celebration background", "radial", "central"):
+                    self.assertIn(cue, first)
+                for cue in ("depth", "perimeter", "upper right", "lower left", "small repeated"):
+                    self.assertNotIn(cue, first)
+                    self.assertIn(cue, second)
+                self.assertNotIn("warm celebratory", second)
+                self.assertIn("warm celebratory", third)
+
+    def test_integration_preserves_finish_channels_for_every_engine(self):
+        source = document_for(CASES[1])
+        source["brief"].update(background_inspiration="abstract celebration background",
+                               visual_semantics={"motif_descriptors": ["small repeated circular forms"],
+                                                 "atmosphere_descriptors": ["warm celebratory"]})
+        source["directions"][0]["direction"].update(
+            composition_strategy="diagonal flow with left-heavy visual mass",
+            focal_strategy="upper left focal structure", depth_strategy="receding layers",
+            border_or_perimeter_strategy="open perimeter", title_safe_region_strategy="quiet upper right",
+            programme_safe_region_strategy="quiet lower left")
+        for engine in (settings.engine_1_id, settings.engine_2_id, settings.engine_3_id):
+            with self.subTest(engine=engine):
+                spec = build_candidate_spec(source, engine, "B")
+                layers = build_layer_plan(spec).layers
+                third = compile_layer_prompt(spec, layers[2], 1)
+                fourth = compile_layer_prompt(spec, layers[3], 1)
+                for channel in (("positive",) if engine == settings.engine_1_id else
+                                ("clip_l", "clip_g") if engine == settings.engine_2_id else
+                                ("clip_l", "clip_g", "t5")):
+                    self.assertIn(getattr(third, channel), getattr(fourth, channel))
+
     def test_final_layer_retry_keeps_source_and_final_absent_until_pass(self):
         client = FakeClient(self.directory, fail_layer=4, fail_times=1)
         self.assertEqual(self.run_chain(client), (True, 1))
@@ -675,7 +792,7 @@ class ProgressiveGenerationTests(unittest.TestCase):
                          title_safe_region_strategy="calm upper centre",
                          programme_safe_region_strategy="calm lower left")
         spec = build_candidate_spec(source, "sdxl-1-0", "B")
-        for layer in build_layer_plan(spec).layers[:3]:
+        for layer in build_layer_plan(spec).layers[1:3]:
             for attempt, reason in ((1, ""), (9, "TREATMENT_DRIFT: missing movement")):
                 prompt = compile_layer_prompt(spec, layer, attempt, reason)
                 active = prompt.clip_g.casefold()
@@ -724,7 +841,7 @@ class ProgressiveGenerationTests(unittest.TestCase):
         for direction_id in expected:
             spec = build_candidate_spec(source, "sdxl-1-0", direction_id)
             contracts[direction_id] = _sdxl_spatial_contract(spec)
-            for layer in build_layer_plan(spec).layers:
+            for layer in build_layer_plan(spec).layers[1:]:
                 for attempt, reason in ((1, ""), (9, "PALETTE_OFF"),
                                         (9, "PALETTE_ROLE_DRIFT"), (9, "PRIMARY_MISSING"),
                                         (9, "SECONDARY_MISSING"), (9, "HUMAN"),
@@ -752,7 +869,7 @@ class ProgressiveGenerationTests(unittest.TestCase):
             programme_safe_region_strategy="reduced activity around the information area",
         )
         spec = build_candidate_spec(source, "sdxl-1-0", "B")
-        compiled = compile_layer_prompt(spec, build_layer_plan(spec).layers[0], 1)
+        compiled = compile_layer_prompt(spec, build_layer_plan(spec).layers[1], 1)
         active = compiled.clip_g.casefold()
         for cue in ("distant opening", "strongest principal opening", "large distant structures",
                     "decorative the boundaries", "restrained calm area", "reduced calm area"):
@@ -804,8 +921,11 @@ class ProgressiveGenerationTests(unittest.TestCase):
                                           123, "test/short-spatial", compiled_prompt=compiled)
                 text_g = workflow["16"]["inputs"]["text_g"].casefold()
                 self.assertLessEqual(len(text_g.split()), 60)
-                for cue in expected:
-                    self.assertIn(cue, text_g)
+                if layer.layer_id >= 2:
+                    for cue in expected:
+                        self.assertIn(cue, text_g)
+                else:
+                    self.assertIn("focal", text_g)
         self.assertIn("frontal viewpoint", _spatial_instruction({
             "composition_strategy": "frontal viewpoint", "focal_strategy": "",
             "depth_strategy": ""}))

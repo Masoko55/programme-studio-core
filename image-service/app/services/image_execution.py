@@ -55,9 +55,10 @@ from app.services.prompt_repository import (
     load_prompts_document,
 )
 from app.services.candidate_spec import build_candidate_spec
-from app.services.prompt_compiler import compile_candidate_prompt, compile_layer_prompt, failure_category, retry_stage
-from app.services.sampling_profiles import select_sampling_profile, summarize_failures
-from app.services.layer_plan import build_layer_plan
+from app.services.prompt_compiler import (CompiledPrompt, compile_candidate_prompt,
+                                          compile_layer_prompt, failure_category, retry_stage)
+from app.services.sampling_profiles import SamplingProfile, select_sampling_profile, summarize_failures
+from app.services.layer_plan import LayerSpec, build_layer_plan
 
 
 logger = logging.getLogger(
@@ -2418,6 +2419,57 @@ def _layer_record_path(directory: Path, direction_id: str, layer_id: int) -> Pat
     return directory / f"image-{direction_id.lower()}{suffix}.json"
 
 
+def _accepted_layer_snapshot(result: dict, spec_sha256: str) -> dict:
+    """Retain only the accepted inputs needed to rebuild discarded canvas pixels."""
+    return {"spec_sha256": spec_sha256, "sha256": result["sha256"], "seed": result["seed"],
+            "workflow_sha256": result["workflow_sha256"],
+            "compiled_prompt": result["compiled_prompt"],
+            "sampling_profile": result["sampling_profile"],
+            "retry_stage": result.get("retry_stage") or "initial",
+            "failure_category": result.get("failure_category") or "INITIAL",
+            "final_validation": result["final_validation"]}
+
+
+def _accepted_replay_inputs(snapshot: dict, spec, layer: LayerSpec) -> tuple[CompiledPrompt, SamplingProfile | None]:
+    if (not isinstance(snapshot, dict) or snapshot.get("spec_sha256") != spec.spec_sha256
+            or not re.fullmatch(r"[0-9a-f]{64}", str(snapshot.get("sha256") or ""))
+            or type(snapshot.get("seed")) is not int or not 0 <= snapshot["seed"] < 2**63
+            or not re.fullmatch(r"[0-9a-f]{64}", str(snapshot.get("workflow_sha256") or ""))
+            or not isinstance(snapshot.get("compiled_prompt"), dict)
+            or "sampling_profile" not in snapshot
+            or snapshot.get("sampling_profile") is not None
+            and not isinstance(snapshot.get("sampling_profile"), dict)
+            or not isinstance(snapshot.get("final_validation"), dict)
+            or snapshot["final_validation"].get("decision") != "accepted"):
+        raise CandidateInvariantError(f"Accepted layer {layer.layer_id} cannot be replayed safely")
+    saved = snapshot["compiled_prompt"]
+    fields = ("positive", "negative", "clip_l", "clip_g", "t5")
+    if any(key not in saved for key in fields):
+        raise CandidateInvariantError("Accepted layer prompt is incomplete")
+    compiled = CompiledPrompt(
+        positive=saved["positive"], negative=saved["negative"], clip_l=saved["clip_l"],
+        clip_g=saved["clip_g"], t5=saved["t5"],
+        failure_category=snapshot["failure_category"], retry_stage=snapshot["retry_stage"],
+        spec_sha256=spec.spec_sha256,
+        negative_prompt_channel_active=saved.get("negative_prompt_channel_active", True),
+        negative_semantics_preserved=saved.get("negative_semantics_preserved", True),
+        incompatible_treatments=tuple(saved.get("incompatible_treatments") or ()),
+        semantic_contract_sha256=spec.semantic_contract_sha256,
+        conditioning_coverage=saved.get("conditioning_coverage") or {},
+        engine_capabilities=saved.get("engine_capabilities") or {},
+        truncated=bool(saved.get("truncated", False)),
+        retry_strength_level=saved.get("retry_strength_level") or "BASE",
+    )
+    profile = snapshot["sampling_profile"]
+    try:
+        selected = (SamplingProfile(**{key: profile[key] for key in
+                                      ("name", "steps", "cfg", "sampler_name", "scheduler", "shift")})
+                    if profile is not None else None)
+    except (KeyError, TypeError, ValueError) as error:
+        raise CandidateInvariantError("Accepted layer sampling profile is incomplete") from error
+    return compiled, selected
+
+
 def _verified_working_image(path: Path, expected_sha256: str, engine_id: str) -> Path:
     """Verify the live canvas without making its path durable."""
     data = path.read_bytes()
@@ -2459,8 +2511,7 @@ def _working_canvas(chain: dict, state_path: Path, final_path: Path):
             yield Path(scratch_name)
         finally:
             if not final_path.is_file():
-                chain.update(last_accepted_layer_id=0, last_accepted_image_sha256=None,
-                             last_accepted_image_path=None)
+                chain["last_accepted_image_path"] = None
                 write_json(state_path, chain)
 
 
@@ -2540,7 +2591,7 @@ async def _attempt_progressive_output(*, state, document: dict, output,
             "direction_id": output.direction_id, "candidate_spec_sha256": spec.spec_sha256,
             "last_accepted_layer_id": 0, "last_accepted_image_sha256": None,
             "chain_seed": secrets.randbits(63), "generation_execution_count": 0,
-            "executions": [], "layer_plan": plan_record,
+            "executions": [], "accepted_layers": {}, "layer_plan": plan_record,
         }
         write_json(state_path, chain)
     count = chain.get("generation_execution_count")
@@ -2550,6 +2601,7 @@ async def _attempt_progressive_output(*, state, document: dict, output,
             or accepted > count or type(chain.get("chain_seed")) is not int
             or not 0 <= chain["chain_seed"] < 2**63
             or not isinstance(chain.get("executions"), list)
+            or not isinstance(chain.get("accepted_layers", {}), dict)
             or len(chain["executions"]) != count
             or any(not isinstance(item, dict) or item.get("number") != number
                    for number, item in enumerate(chain["executions"], start=1))):
@@ -2571,6 +2623,13 @@ async def _attempt_progressive_output(*, state, document: dict, output,
     async with ComfyUIClient() as client:
         await _reconcile_previous_session(client, chain, directory, output.direction_id, state_path)
         _discard_legacy_intermediate_pixels(directory, output.direction_id)
+        replay_layers = {str(layer_id): chain.get("accepted_layers", {}).get(str(layer_id))
+                         for layer_id in range(1, chain["last_accepted_layer_id"] + 1)}
+        if any(snapshot is None for snapshot in replay_layers.values()):
+            raise CandidateInvariantError("Accepted progressive history is incomplete")
+        if (replay_layers and chain.get("last_accepted_image_sha256") !=
+                replay_layers[str(chain["last_accepted_layer_id"])].get("sha256")):
+            raise CandidateInvariantError("Accepted progressive SHA-256 history changed")
         if chain["last_accepted_layer_id"]:
             logger.info(
                 "event=progressive_canvas_rebuild reference=%s engine=%s direction=%s "
@@ -2578,8 +2637,7 @@ async def _attempt_progressive_output(*, state, document: dict, output,
                 reference_number, output.engine_id, output.direction_id,
                 chain["last_accepted_layer_id"], chain["generation_execution_count"],
             )
-        chain.update(last_accepted_layer_id=0, last_accepted_image_sha256=None,
-                     last_accepted_image_path=None)
+        chain["last_accepted_image_path"] = None
         write_json(state_path, chain)
         if 9 - chain["generation_execution_count"] < len(plan.layers):
             update_output(state, output.engine_id, output.direction_id, "failed",
@@ -2589,6 +2647,9 @@ async def _attempt_progressive_output(*, state, document: dict, output,
             working_path: Path | None = None
             working_sha: str | None = None
             for layer in plan.layers:
+                historical = replay_layers.get(str(layer.layer_id))
+                if historical is not None:
+                    _accepted_replay_inputs(historical, spec, layer)
                 source_path = working_path
                 source_sha = working_sha
                 attempts_in_session = 0
@@ -2612,7 +2673,8 @@ async def _attempt_progressive_output(*, state, document: dict, output,
                         seed = reservation["seed"]
                     else:
                         execution_number = chain["generation_execution_count"] + 1
-                        seed = chain["chain_seed"] if attempts_in_session == 0 else secrets.randbits(63)
+                        seed = (historical["seed"] if historical is not None and attempts_in_session == 0
+                                else chain["chain_seed"] if attempts_in_session == 0 else secrets.randbits(63))
                         if attempts_in_session:
                             used_seeds = {item.get("seed") for item in chain["executions"]}
                             while seed in used_seeds:
@@ -2627,9 +2689,12 @@ async def _attempt_progressive_output(*, state, document: dict, output,
                     attempt = int(prior.get("attempt_count", 0)) + 1
                     prompt_attempt = attempt if reason else 1
                     try:
-                        compiled = compile_layer_prompt(spec, layer, prompt_attempt, reason,
-                                                        failure_history=history)
-                        profile = select_sampling_profile(output.engine_id, prompt_attempt, history)
+                        if historical is not None:
+                            compiled, profile = _accepted_replay_inputs(historical, spec, layer)
+                        else:
+                            compiled = compile_layer_prompt(spec, layer, prompt_attempt, reason,
+                                                            failure_history=history)
+                            profile = select_sampling_profile(output.engine_id, prompt_attempt, history)
                         result = await client.generate_image(
                             reference_number, output.engine_id, output.direction_id,
                             compiled.positive, compiled.negative, compiled_prompt=compiled,
@@ -2639,7 +2704,10 @@ async def _attempt_progressive_output(*, state, document: dict, output,
                             source_image_path=source_path, source_image_sha256=source_sha,
                             generation_execution_number=execution_number,
                             chain_seed_before=chain["chain_seed"], working_directory=scratch,
-                            fresh_canvas=attempts_in_session == 0,
+                            fresh_canvas=historical is not None or attempts_in_session == 0,
+                            replay_expected_sha256=historical["sha256"] if historical else None,
+                            replay_workflow_sha256=historical["workflow_sha256"] if historical else None,
+                            replay_validation=historical["final_validation"] if historical else None,
                         )
                     except (ComfyUIError, OSError, ValueError) as error:
                         failed = json.loads(record_path.read_text(encoding="utf-8")) if record_path.is_file() else {}
@@ -2687,6 +2755,10 @@ async def _attempt_progressive_output(*, state, document: dict, output,
                                 layer.layer_id, execution_number, str(error)[:200],
                             )
                             raise ProgressiveInterruption(str(error)) from error
+                        if historical is not None:
+                            raise ProgressiveInterruption(
+                                "Accepted layer replay failed without changing its historical seed"
+                            ) from error
                         attempts_in_session += 1
                         if chain["generation_execution_count"] >= 9:
                             update_output(state, output.engine_id, output.direction_id, "failed",
@@ -2695,6 +2767,8 @@ async def _attempt_progressive_output(*, state, document: dict, output,
                         continue
                     canvas = Path(result["working_image_path"])
                     _verified_working_image(canvas, result["sha256"], output.engine_id)
+                    if historical is not None and result["sha256"] != historical["sha256"]:
+                        raise CandidateInvariantError("Replayed accepted layer changed pixels")
                     if source_path is not None:
                         source_path.unlink(missing_ok=True)
                     working_path = canvas
@@ -2703,8 +2777,11 @@ async def _attempt_progressive_output(*, state, document: dict, output,
                     chain["executions"][-1].update(
                         status="accepted", prompt_id=result.get("prompt_id"),
                         workflow_sha256=result.get("workflow_sha256"),
-                        attempt_count=result.get("attempt_count"),
+                        attempt_count=result.get("attempt_count"), sha256=working_sha,
                     )
+                    chain.setdefault("accepted_layers", {})[str(layer.layer_id)] = (
+                        historical if historical is not None
+                        else _accepted_layer_snapshot(result, spec.spec_sha256))
                     chain.update(last_accepted_layer_id=layer.layer_id,
                                  last_accepted_image_sha256=working_sha, chain_seed=result["seed"])
                     write_json(state_path, chain)

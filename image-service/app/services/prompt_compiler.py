@@ -1042,7 +1042,7 @@ def compile_layer_prompt(spec: CandidateSpec, layer: LayerSpec, attempt: int,
     """Compile active requirements once for each engine's native channels."""
     compiled = (compile_layer_prompt(spec, replace(layer, layer_id=3), attempt, reason,
                                      failure_history=failure_history)
-                if spec.engine_id == "sdxl-1-0" and layer.layer_id == 4 else
+                if layer.layer_id == 4 else
                 compile_candidate_prompt(spec, attempt, reason, concise=True,
                                          failure_history=failure_history))
     if layer.layer_id == 4:
@@ -1070,12 +1070,14 @@ def compile_layer_prompt(spec: CandidateSpec, layer: LayerSpec, attempt: int,
         f"Palette: {palette}.",
         f"Composition: {_first_words(design['composition_strategy'], 12)}.",
         f"Focal: {_first_words(design['focal_strategy'], 9)}.",
+        f"Event context: {_first_words(_event_context(spec), 8)}." if _event_context(spec) else "",
+    )
+    structure = (
         f"Depth: {_first_words(design['depth_strategy'], 9)}.",
         f"Perimeter: {_first_words(design['border_or_perimeter_strategy'], 9)}.",
         f"Quiet areas: {_first_words(design['title_safe_region_strategy'], 9)}; "
         f"{_first_words(design['programme_safe_region_strategy'], 9)}.",
-        f"Event context: {_first_words(_event_context(spec), 8)}." if _event_context(spec) else "",
-    )
+    ) if "depth" in layer.active_dimensions else ()
     identity = ()
     if "motif" in layer.active_dimensions:
         motif = _direction_motif(spec)
@@ -1110,12 +1112,13 @@ def compile_layer_prompt(spec: CandidateSpec, layer: LayerSpec, attempt: int,
         global_safety += " No depicted humanoid or costumed figure."
     correction = (f"Correction: {_first_words(_runtime_correction(runtime_retry_category(reason), compiled.retry_stage), 18)}."
                   if attempt > 1 and failure_category(reason) != "VISION_UNAVAILABLE" else "")
-    sections = (*foundation, *identity, *finish, correction)
+    sections = (*foundation, *structure, *identity, *finish, correction)
     positive = _background_only(_join_sections(*sections, global_safety), spec)
     def layer_coverage(channels: dict[str, str]) -> dict[str, list[str]]:
         labels = {"subject": "subject", "event_context": "event", "palette": "palette",
                   "palette_relationship": "palette", "composition": "composition",
-                  "focal": "focal", "depth": "depth", "perimeter": "perimeter",
+                  "focal": "focal", "flow": "flow", "mass": "mass",
+                  "viewpoint": "viewpoint", "depth": "depth", "perimeter": "perimeter",
                   "safe_regions": "quiet", "motif": "motif", "treatment": "treatment",
                   "visual_anchors": "anchors", "atmosphere": "atmosphere", "audience": "audience",
                   "materials": "materials", "lighting": "lighting"}
@@ -1126,11 +1129,15 @@ def compile_layer_prompt(spec: CandidateSpec, layer: LayerSpec, attempt: int,
         positive = _join_sections(positive, _affirmative_palette(spec))
         return replace(compiled, positive=positive, clip_l=None, clip_g=None, t5=None,
                        conditioning_coverage=layer_coverage({"positive": positive}))
-    clip_l = _join_sections(foundation[0], foundation[1], foundation[7],
+    clip_l = _join_sections(foundation[0], foundation[1], foundation[2], foundation[3], foundation[4],
                            identity[0] if identity else "",
+                           f"Atmosphere: {_first_words(', '.join(design['visual_semantics']['atmosphere_descriptors']), 5)}."
+                           if finish and design['visual_semantics']['atmosphere_descriptors'] else "",
                            finish[1] if finish else "")
     if spec.engine_id == "sdxl-1-0":
-        spatial = _sdxl_spatial_contract(spec)
+        full_spatial = _sdxl_spatial_contract(spec)
+        spatial = (full_spatial if structure else "; ".join(
+            part for part in full_spatial.split("; ") if part.startswith("Focal ")))
         structured_motif = bool(design["visual_semantics"]["motif_descriptors"] or
                                 design["visual_semantics"]["motif_structure_description"])
         subject_words, palette_words, motif_words, treatment_words, correction_words = 7, 18, 5, 5, 5
@@ -1161,7 +1168,7 @@ def compile_layer_prompt(spec: CandidateSpec, layer: LayerSpec, attempt: int,
                        conditioning_coverage=layer_coverage({"positive": positive,
                                                             "clip_l": clip_l, "clip_g": clip_g}))
     clip_g = _join_sections(foundation[0], foundation[1], foundation[2], foundation[3],
-                            foundation[7], finish[1] if finish else "",
+                            foundation[4], *structure, finish[1] if finish else "",
                             identity[0] if identity else "", identity[2] if identity else "",
                             finish[0] if finish else "", correction, global_safety)
     if spec.engine_id == "sd-3-5-medium" and len(clip_g.split()) > 75:

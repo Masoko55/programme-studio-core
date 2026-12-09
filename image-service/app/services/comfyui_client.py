@@ -2776,6 +2776,21 @@ class ComfyUIClient:
             visual_design = None
         record_path = record_path or image_path.with_suffix(".json")
         primary_colour, secondary_colour = palette
+        final_attempt_path = None
+        if final_layer:
+            final_attempt_path = (peer_directory or image_path.parent) / (
+                f"image-{direction_id.lower()}.attempt-{record['attempt_count']:02d}.png"
+            )
+            try:
+                write_bytes(final_attempt_path, candidate_path.read_bytes())
+                record.update(
+                    final_attempt_image_path=str(final_attempt_path),
+                    final_attempt_sha256=hashlib.sha256(final_attempt_path.read_bytes()).hexdigest(),
+                    final_attempt_outcome="pending",
+                )
+                write_json(record_path, record)
+            except (OSError, ValueError) as error:
+                raise ComfyUIError("Unable to persist final-attempt image evidence") from error
         raw_validation = None
         normalized_path = image_path.with_suffix(".normalized.part.png")
         palette_normalized = False
@@ -3025,8 +3040,10 @@ class ComfyUIClient:
                 if not (
                     palette_normalized
                 ):
-                    rejected_path = image_path.with_name(
-                        f"{image_path.stem}.attempt-{record['attempt_count']:02d}.rejected.png"
+                    rejected_directory = peer_directory or image_path.parent
+                    rejected_path = rejected_directory / (
+                        f"image-{direction_id.lower()}.attempt-"
+                        f"{record['attempt_count']:02d}.rejected.png"
                     )
                     if layer is None or final_layer:
                         write_bytes(rejected_path, candidate_path.read_bytes())
@@ -3048,6 +3065,7 @@ class ComfyUIClient:
                         ),
                         rejected_image_path=(str(rejected_path)
                                              if layer is None or final_layer else None),
+                        final_attempt_outcome="rejected" if final_layer else record.get("final_attempt_outcome"),
                     )
                     record["secondary_failure_categories"] = [
                         item for item in record["all_failure_categories"]
@@ -3509,6 +3527,10 @@ class ComfyUIClient:
         replay_workflow_sha256: str | None = None,
         replay_validation: dict | None = None,
         final_layer: bool = False,
+        final_layer_id: int | None = None,
+        layer_position: int | None = None,
+        layer_count: int | None = None,
+        source_layer_id: int | None = None,
     ) -> dict:
         workflow_name(
             engine_id
@@ -3547,7 +3569,9 @@ class ComfyUIClient:
             exist_ok=True,
         )
 
-        layer_suffix = f".layer-{layer.layer_id}" if layer and layer.layer_id < 4 else ""
+        layer_suffix = (
+            f".layer-{layer.layer_id}" if layer and layer.layer_id != final_layer_id else ""
+        )
         record_path = (
             directory
             / (
@@ -3771,9 +3795,16 @@ class ComfyUIClient:
                 generation_mode="progressive_text_to_image" if layer.layer_id == 1 else "progressive_img2img",
                 GENERATION_MODE="progressive_text_to_image" if layer.layer_id == 1 else "progressive_img2img",
                 layer_id=layer.layer_id, layer_name=layer.name,
+                layer_position=layer_position, layer_count=layer_count,
                 active_dimensions=list(layer.active_dimensions), denoise=layer.denoise,
                 generation_execution_number=generation_execution_number,
-                source_layer_id=layer.layer_id - 1 if layer.layer_id > 1 else None,
+                final_layer=final_layer,
+                final_layer_id=final_layer_id,
+                final_attempt_number=(
+                    _candidate_attempt_number(previous, retrying_candidate)
+                    if final_layer else None
+                ),
+                source_layer_id=source_layer_id,
                 source_image_sha256=source_image_sha256,
                 source_image_path=None if working_directory is not None else (
                     str(source_image_path) if source_image_path else None),
@@ -3830,15 +3861,24 @@ class ComfyUIClient:
             "reference=%s "
             "engine=%s "
             "direction=%s "
+            "layer=%s layer_position=%s layer_count=%s final_layer=%s "
             "attempt=%s "
+            "final_attempt=%s replay=%s execution=%s status=submitted "
             "seed=%s "
             "prompt_id=%s",
             reference_number,
             engine_id,
             direction_id,
+            record.get("layer_id"),
+            record.get("layer_position"),
+            record.get("layer_count"),
+            record.get("final_layer", False),
             record.get(
                 "attempt_count"
             ),
+            record.get("final_attempt_number"),
+            bool(replay_expected_sha256),
+            generation_execution_number,
             seed,
             prompt_id,
         )
@@ -3887,6 +3927,7 @@ class ComfyUIClient:
             error=None,
             rejection_reason=None,
             output_path=str(image_path) if layer is None else None,
+            final_attempt_outcome="accepted" if final_layer else None,
             remote_image=(
                 descriptor
             ),

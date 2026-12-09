@@ -295,7 +295,7 @@ class ProgressiveGenerationTests(unittest.TestCase):
         self.assertEqual([call["layer"] for call in resumed.calls], [1, 2, 3, 4])
         self.assertEqual(resumed.calls[0]["seed"], chain["chain_seed"])
         self.assertEqual([call["execution"] for call in resumed.calls], [3, 4, 5, 6])
-        self.assertEqual(json.loads(record_path.read_text())["attempt_count"], 2)
+        self.assertEqual(self.chain_state()["accepted_layers"]["2"]["attempt_count"], 2)
 
     def test_restart_discards_unsubmitted_reservation_then_rebuilds(self):
         class InterruptAfterRejection(FakeClient):
@@ -491,7 +491,7 @@ class ProgressiveGenerationTests(unittest.TestCase):
                 for layer_id in (2, 3, 4):
                     source = client.calls[layer_id - 1]["source"]
                     self.assertEqual(source.parent, client.calls[0]["scratch"])
-                    previous = json.loads((self.directory / f"image-b.layer-{layer_id - 1}.json").read_text())
+                    previous = self.chain_state()["accepted_layers"][str(layer_id - 1)]
                     self.assertEqual(client.calls[layer_id - 1]["source_sha"], previous["sha256"])
 
     def test_budget_never_submits_execution_ten(self):
@@ -611,7 +611,8 @@ class ProgressiveGenerationTests(unittest.TestCase):
         chain = self.chain_state()
         for number in range(3, 7):
             chain["executions"].append({"number": number, "layer_id": 3,
-                                        "seed": chain["chain_seed"], "status": "failed"})
+                                        "seed": chain["chain_seed"], "status": "failed",
+                                        "is_replay": False, "is_final": False})
         chain["generation_execution_count"] = 6
         chain["intermediate_execution_count"] = 6
         write_json(chain_path, chain)
@@ -627,7 +628,8 @@ class ProgressiveGenerationTests(unittest.TestCase):
         chain = self.chain_state()
         for number in range(3, 6):
             chain["executions"].append({"number": number, "layer_id": 3,
-                                        "seed": chain["chain_seed"], "status": "failed"})
+                                        "seed": chain["chain_seed"], "status": "failed",
+                                        "is_replay": False, "is_final": False})
         chain["generation_execution_count"] = 5
         write_json(chain_path, chain)
         resumed = FakeClient(self.directory)
@@ -680,7 +682,8 @@ class ProgressiveGenerationTests(unittest.TestCase):
         self.assertEqual(chain["generation_execution_count"], 2)
         chain["generation_execution_count"] = 3
         chain["executions"].append({"number": 3, "layer_id": 3,
-                                    "seed": chain["chain_seed"], "status": "reserved"})
+                                    "seed": chain["chain_seed"], "status": "reserved",
+                                    "is_replay": False, "is_final": False})
         write_json(chain_path, chain)
         write_json(self.directory / "image-b.layer-3.json", {
             "status": "prepared", "generation_execution_number": 3,

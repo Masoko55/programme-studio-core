@@ -2428,6 +2428,7 @@ def _layer_record_path(directory: Path, direction_id: str, layer_id: int,
 def _accepted_layer_snapshot(result: dict, spec_sha256: str) -> dict:
     """Retain only the accepted inputs needed to rebuild discarded canvas pixels."""
     return {"spec_sha256": spec_sha256, "sha256": result["sha256"], "seed": result["seed"],
+            "attempt_count": result.get("attempt_count"),
             "workflow_sha256": result["workflow_sha256"],
             "compiled_prompt": result["compiled_prompt"],
             "sampling_profile": result["sampling_profile"],
@@ -2509,6 +2510,16 @@ def _discard_legacy_intermediate_pixels(directory: Path, direction_id: str) -> N
                 write_json(record_path, record)
 
 
+def _cleanup_completed_layer_json(directory: Path, direction_id: str,
+                                  plan: LayerPlan, final_layer_id: int) -> None:
+    """Remove only disposable progressive layer records after completion."""
+    for item in plan.layers:
+        if item.layer_id == final_layer_id:
+            continue
+        _layer_record_path(directory, direction_id, item.layer_id, final_layer_id).unlink(
+            missing_ok=True)
+
+
 @contextmanager
 def _working_canvas(chain: dict, state_path: Path, final_path: Path):
     """Own live pixels and remove active-canvas claims when they are released."""
@@ -2532,10 +2543,7 @@ async def _reconcile_previous_session(client: ComfyUIClient, chain: dict,
     layer_ids = {item.get("layer_id") for item in chain.get("layer_plan", [])}
     if type(layer_id) is not int or layer_id not in layer_ids:
         raise CandidateInvariantError("Progressive execution layer is malformed")
-    final_layer_id = max(
-        (item.get("layer_id", 0) for item in chain.get("layer_plan", [])),
-        default=4,
-    )
+    final_layer_id = (chain.get("layer_plan") or [{}])[-1].get("layer_id", 4)
     record_path = _layer_record_path(directory, direction_id, layer_id, final_layer_id)
     record = json.loads(record_path.read_text(encoding="utf-8")) if record_path.is_file() else {}
     current = record.get("generation_execution_number") == last["number"]
@@ -2584,6 +2592,10 @@ async def _attempt_progressive_output(*, state, document: dict, output,
     """Build the active layer plan in one bounded, disposable canvas session."""
     spec = build_candidate_spec(document, output.engine_id, output.direction_id)
     plan = build_layer_plan(spec)
+    layer_ids = [item.layer_id for item in plan.layers]
+    if (not layer_ids or len(layer_ids) != len(set(layer_ids))
+            or any(type(layer_id) is not int for layer_id in layer_ids)):
+        raise CandidateInvariantError("Progressive layer plan is empty or has duplicate IDs")
     final_layer_id = plan.layers[-1].layer_id
     plan_record = [{"layer_id": item.layer_id, "name": item.name,
                     "active_dimensions": list(item.active_dimensions), "denoise": item.denoise}
@@ -2601,8 +2613,9 @@ async def _attempt_progressive_output(*, state, document: dict, output,
         chain = {
             "reference_number": reference_number, "engine_id": output.engine_id,
             "direction_id": output.direction_id, "candidate_spec_sha256": spec.spec_sha256,
-            "last_accepted_layer_id": 0, "last_accepted_image_sha256": None,
+            "last_accepted_layer_id": None, "last_accepted_image_sha256": None,
             "chain_seed": secrets.randbits(63), "generation_execution_count": 0,
+            "progressive_accounting_version": 2,
             "intermediate_execution_count": 0, "final_image_attempt_count": 0,
             "replay_execution_count": 0,
             "executions": [], "accepted_layers": {}, "layer_plan": plan_record,
@@ -2613,6 +2626,12 @@ async def _attempt_progressive_output(*, state, document: dict, output,
     final_count = chain.get("final_image_attempt_count", 0)
     replay_count = chain.get("replay_execution_count", 0)
     accepted = chain.get("last_accepted_layer_id")
+    legacy_accounting = chain.get("progressive_accounting_version") != 2
+    if (legacy_accounting and chain.get("accepted_layers")
+            and chain.get("executions")):
+        raise CandidateInvariantError(
+            "Legacy progressive accounting is ambiguous; manual reconciliation required"
+        )
     if (isinstance(chain.get("executions"), list)
             and type(count) is int and count == len(chain["executions"])
             and type(final_count) is int and type(replay_count) is int
@@ -2628,13 +2647,21 @@ async def _attempt_progressive_output(*, state, document: dict, output,
                      final_image_attempt_count=final_count,
                      replay_execution_count=replay_count)
         write_json(state_path, chain)
+    accepted_is_legacy_empty = accepted == 0 and final_layer_id != 0
+    plan_layer_ids = {item["layer_id"] for item in plan_record}
+    if (chain.get("progressive_accounting_version") == 2
+            and any(not isinstance(item.get("is_replay"), bool)
+                    or not isinstance(item.get("is_final"), bool)
+                    for item in chain.get("executions", []) if isinstance(item, dict))):
+        raise CandidateInvariantError("Progressive execution classification is incomplete")
     if (type(count) is not int or count < 0
             or type(intermediate_count) is not int or not 0 <= intermediate_count <= MAX_PROGRESSIVE_INTERMEDIATE_EXECUTIONS
             or type(final_count) is not int or not 0 <= final_count <= MAX_PROGRESSIVE_FINAL_ATTEMPTS
             or type(replay_count) is not int or not 0 <= replay_count <= MAX_PROGRESSIVE_REPLAY_EXECUTIONS
             or count != (intermediate_count + final_count + replay_count)
-            or type(accepted) is not int or not 0 <= accepted <= final_layer_id
-            or accepted > count or type(chain.get("chain_seed")) is not int
+            or (accepted is not None and not accepted_is_legacy_empty
+                and (type(accepted) is not int or accepted not in plan_layer_ids))
+            or type(chain.get("chain_seed")) is not int
             or not 0 <= chain["chain_seed"] < 2**63
             or not isinstance(chain.get("executions"), list)
             or not isinstance(chain.get("accepted_layers", {}), dict)
@@ -2652,6 +2679,14 @@ async def _attempt_progressive_output(*, state, document: dict, output,
                 raise CandidateInvariantError("Final progressive image SHA-256 mismatch")
             update_output(state, output.engine_id, output.direction_id, "complete",
                           str(final_path), final_record["sha256"])
+            try:
+                _cleanup_completed_layer_json(
+                    directory, output.direction_id, plan, final_layer_id)
+            except OSError as error:
+                logger.warning(
+                    "event=progressive_cleanup_failed reference=%s engine=%s direction=%s reason=%s",
+                    reference_number, output.engine_id, output.direction_id, str(error)[:200],
+                )
             return True, 0
         final_record.update(status="session_ended", output_path=None)
         write_json(final_record_path, final_record)
@@ -2660,19 +2695,24 @@ async def _attempt_progressive_output(*, state, document: dict, output,
     async with ComfyUIClient() as client:
         await _reconcile_previous_session(client, chain, directory, output.direction_id, state_path)
         _discard_legacy_intermediate_pixels(directory, output.direction_id)
-        replay_layers = {str(layer_id): chain.get("accepted_layers", {}).get(str(layer_id))
-                         for layer_id in range(1, chain["last_accepted_layer_id"] + 1)}
+        accepted_id = None if accepted_is_legacy_empty else chain.get("last_accepted_layer_id")
+        accepted_position = next(
+            (index for index, item in enumerate(plan.layers) if item.layer_id == accepted_id), -1)
+        replay_layers = {
+            str(item.layer_id): chain.get("accepted_layers", {}).get(str(item.layer_id))
+            for item in plan.layers[:accepted_position + 1]
+        }
         if any(snapshot is None for snapshot in replay_layers.values()):
             raise CandidateInvariantError("Accepted progressive history is incomplete")
         if (replay_layers and chain.get("last_accepted_image_sha256") !=
-                replay_layers[str(chain["last_accepted_layer_id"])].get("sha256")):
+                replay_layers[str(accepted_id)].get("sha256")):
             raise CandidateInvariantError("Accepted progressive SHA-256 history changed")
-        if chain["last_accepted_layer_id"]:
+        if accepted_position >= 0:
             logger.info(
                 "event=progressive_canvas_rebuild reference=%s engine=%s direction=%s "
                 "previous_accepted_layer=%s execution_count=%s",
                 reference_number, output.engine_id, output.direction_id,
-                chain["last_accepted_layer_id"], chain["generation_execution_count"],
+                accepted_id, chain["generation_execution_count"],
             )
         chain["last_accepted_image_path"] = None
         write_json(state_path, chain)
@@ -2758,6 +2798,13 @@ async def _attempt_progressive_output(*, state, document: dict, output,
                             replay_workflow_sha256=historical["workflow_sha256"] if historical else None,
                             replay_validation=historical["final_validation"] if historical else None,
                             final_layer=layer == plan.layers[-1],
+                            final_layer_id=final_layer_id,
+                            layer_position=plan.layers.index(layer) + 1,
+                            layer_count=len(plan.layers),
+                            source_layer_id=(
+                                plan.layers[plan.layers.index(layer) - 1].layer_id
+                                if plan.layers.index(layer) else None
+                            ),
                         )
                     except (ComfyUIError, OSError, ValueError) as error:
                         failed = json.loads(record_path.read_text(encoding="utf-8")) if record_path.is_file() else {}
@@ -2849,6 +2896,14 @@ async def _attempt_progressive_output(*, state, document: dict, output,
             output.workflow_sha256 = final_record["workflow_sha256"]
             update_output(state, output.engine_id, output.direction_id, "complete",
                           str(final_path), working_sha)
+            try:
+                _cleanup_completed_layer_json(
+                    directory, output.direction_id, plan, final_layer_id)
+            except OSError as error:
+                logger.warning(
+                    "event=progressive_cleanup_failed reference=%s engine=%s direction=%s reason=%s",
+                    reference_number, output.engine_id, output.direction_id, str(error)[:200],
+                )
     return True, int(generated)
 
 

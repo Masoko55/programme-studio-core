@@ -58,7 +58,7 @@ from app.services.candidate_spec import build_candidate_spec
 from app.services.prompt_compiler import (CompiledPrompt, compile_candidate_prompt,
                                           compile_layer_prompt, failure_category, retry_stage)
 from app.services.sampling_profiles import SamplingProfile, select_sampling_profile, summarize_failures
-from app.services.layer_plan import LayerSpec, build_layer_plan
+from app.services.layer_plan import LayerPlan, LayerSpec, build_layer_plan
 
 
 logger = logging.getLogger(
@@ -2608,6 +2608,10 @@ async def _attempt_progressive_output(*, state, document: dict, output,
     existing_final = json.loads(final_record_path.read_text(encoding="utf-8")) \
         if final_record_path.is_file() else {}
     if existing_final.get("status") == "complete" and final_path.is_file():
+        if (existing_final.get("candidate_spec_sha256") != spec.spec_sha256
+                or existing_final.get("engine_id") not in (None, output.engine_id)
+                or existing_final.get("direction_id") not in (None, output.direction_id)):
+            raise CandidateInvariantError("Completed progressive output identity mismatch")
         if hashlib.sha256(final_path.read_bytes()).hexdigest() != existing_final.get("sha256"):
             raise CandidateInvariantError("Final progressive image SHA-256 mismatch")
         update_output(state, output.engine_id, output.direction_id, "complete",
@@ -2665,7 +2669,7 @@ async def _attempt_progressive_output(*, state, document: dict, output,
                      final_image_attempt_count=final_count,
                      replay_execution_count=replay_count)
         write_json(state_path, chain)
-    accepted_is_legacy_empty = accepted == 0 and final_layer_id != 0
+    accepted_is_legacy_empty = not current_accounting and accepted == 0
     plan_layer_ids = {item["layer_id"] for item in plan_record}
     if (current_accounting
             and any(not isinstance(item.get("is_replay"), bool)

@@ -1122,7 +1122,8 @@ class ProgressiveGenerationTests(unittest.TestCase):
              patch("app.services.comfyui_client.validate_background", side_effect=error):
             with self.assertRaises(ComfyUIError):
                 ComfyUIClient()._validate_downloaded_candidate(
-                    record, True, image_path, candidate, {}, ("royal blue", "red"), layer)
+                    record, True, image_path, candidate, {}, ("royal blue", "red"), layer,
+                    final_layer=True)
         preview = self.directory / "image-b.attempt-02.rejected.png"
         self.assertTrue(preview.is_file())
         self.assertEqual(record["rejected_image_path"], str(preview))

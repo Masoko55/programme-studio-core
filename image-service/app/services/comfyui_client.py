@@ -2760,7 +2760,7 @@ class ComfyUIClient:
 
         return prompt_id
 
-    def _validate_downloaded_candidate(self, record: dict, retrying_candidate: bool, image_path: Path, candidate_path: Path, descriptor: dict, palette: tuple[str | None, str | None], layer: LayerSpec | None = None, record_path: Path | None = None, peer_directory: Path | None = None) -> tuple[dict, dict | None, bool, str | None]:
+    def _validate_downloaded_candidate(self, record: dict, retrying_candidate: bool, image_path: Path, candidate_path: Path, descriptor: dict, palette: tuple[str | None, str | None], layer: LayerSpec | None = None, record_path: Path | None = None, peer_directory: Path | None = None, final_layer: bool = False) -> tuple[dict, dict | None, bool, str | None]:
         reference_number = record["reference_number"]
         engine_id = record["engine_id"]
         direction_id = record["direction_id"]
@@ -3028,7 +3028,7 @@ class ComfyUIClient:
                     rejected_path = image_path.with_name(
                         f"{image_path.stem}.attempt-{record['attempt_count']:02d}.rejected.png"
                     )
-                    if layer is None or layer.layer_id == 4:
+                    if layer is None or final_layer:
                         write_bytes(rejected_path, candidate_path.read_bytes())
                     record.update(
                         status=(
@@ -3047,7 +3047,7 @@ class ComfyUIClient:
                             descriptor
                         ),
                         rejected_image_path=(str(rejected_path)
-                                             if layer is None or layer.layer_id == 4 else None),
+                                             if layer is None or final_layer else None),
                     )
                     record["secondary_failure_categories"] = [
                         item for item in record["all_failure_categories"]
@@ -3508,6 +3508,7 @@ class ComfyUIClient:
         replay_expected_sha256: str | None = None,
         replay_workflow_sha256: str | None = None,
         replay_validation: dict | None = None,
+        final_layer: bool = False,
     ) -> dict:
         workflow_name(
             engine_id
@@ -3862,12 +3863,13 @@ class ComfyUIClient:
             write_json(record_path, record)
             return {**record, "reused": False, "working_image_path": str(image_path)}
 
-        validation, raw_validation, palette_normalized, raw_palette_error = (
-            self._validate_downloaded_candidate(
-                record, retrying_candidate, image_path, candidate_path, descriptor,
-                (primary_colour, secondary_colour), layer, record_path, directory,
-            )
-        )
+        validation_args = (record, retrying_candidate, image_path, candidate_path, descriptor,
+                           (primary_colour, secondary_colour), layer, record_path, directory)
+        if final_layer:
+            validation = self._validate_downloaded_candidate(*validation_args, final_layer=True)
+        else:
+            validation = self._validate_downloaded_candidate(*validation_args)
+        validation, raw_validation, palette_normalized, raw_palette_error = validation
 
         record.update(
             validation,

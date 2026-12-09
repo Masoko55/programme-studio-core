@@ -188,6 +188,21 @@ class ProgressiveGenerationTests(unittest.TestCase):
         self.assertEqual([call["execution"] for call in resumed.calls], [3, 4, 5, 6])
         self.assertFalse(list(self.directory.glob("image-b.layer-*.png")))
 
+    def test_completed_job_visit_retries_cleanup_without_generation(self):
+        self.assertEqual(self.run_chain(FakeClient(self.directory)), (True, 1))
+        write_json(self.directory / "image-b.layer-1.json", {"temporary": True})
+        state = ImageJobState(reference_number="ABCDEF-123456", status="ready",
+                              current_stage="planned", total_outputs=1, completed_outputs=1,
+                              outputs=[ImageOutputRecord(engine_id=self.engine, engine_label="SDXL",
+                                                         direction_id=self.direction, status="complete")])
+        with patch.object(settings, "programme_data_path", self.root):
+            persist_image_job_state(state)
+        client = FakeClient(self.directory)
+        result = self.run_job(client)
+        self.assertEqual(result.outputs[0].status, "complete")
+        self.assertFalse((self.directory / "image-b.layer-1.json").exists())
+        self.assertEqual(client.calls, [])
+
     def test_interrupted_canvas_replays_accepted_historical_seeds(self):
         self.persist_job()
         first = FakeClient(self.directory, stop_layer=3)

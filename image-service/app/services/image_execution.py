@@ -2520,6 +2520,38 @@ def _cleanup_completed_layer_json(directory: Path, direction_id: str,
             missing_ok=True)
 
 
+def _retry_completed_progressive_cleanup(*, document: dict, output,
+                                         reference_number: str) -> bool:
+    """Retry local cleanup for a verified completed candidate without engines."""
+    directory, state_path = _progressive_paths(
+        reference_number, output.engine_id, output.direction_id)
+    if not state_path.is_file():
+        return False
+    spec = build_candidate_spec(document, output.engine_id, output.direction_id)
+    plan = build_layer_plan(spec)
+    final_layer_id = plan.layers[-1].layer_id
+    plan_record = [{"layer_id": item.layer_id, "name": item.name,
+                    "active_dimensions": list(item.active_dimensions), "denoise": item.denoise}
+                   for item in plan.layers]
+    chain = json.loads(state_path.read_text(encoding="utf-8"))
+    if (chain.get("candidate_spec_sha256") != spec.spec_sha256
+            or chain.get("engine_id") != output.engine_id
+            or chain.get("direction_id") != output.direction_id
+            or chain.get("layer_plan") != plan_record):
+        raise CandidateInvariantError("Completed progressive cleanup identity mismatch")
+    final_path = directory / f"image-{output.direction_id.lower()}.png"
+    final_record_path = _layer_record_path(directory, output.direction_id,
+                                           final_layer_id, final_layer_id)
+    final_record = json.loads(final_record_path.read_text(encoding="utf-8")) \
+        if final_record_path.is_file() else {}
+    if final_record.get("status") != "complete" or not final_path.is_file():
+        return False
+    if hashlib.sha256(final_path.read_bytes()).hexdigest() != final_record.get("sha256"):
+        raise CandidateInvariantError("Completed progressive image SHA-256 mismatch")
+    _cleanup_completed_layer_json(directory, output.direction_id, plan, final_layer_id)
+    return True
+
+
 @contextmanager
 def _working_canvas(chain: dict, state_path: Path, final_path: Path):
     """Own live pixels and remove active-canvas claims when they are released."""
@@ -3149,6 +3181,21 @@ async def execute_image_job(
         persist_image_job_state(
             state
         )
+
+        # Completed candidates need only local artifact maintenance. Run this
+        # before any Ollama/engine preparation so cleanup-only visits remain
+        # entirely generation-free.
+        for output in state.outputs:
+            if output.status == "complete":
+                try:
+                    _retry_completed_progressive_cleanup(
+                        document=document, output=output,
+                        reference_number=reference_number)
+                except OSError as error:
+                    logger.warning(
+                        "event=progressive_cleanup_failed reference=%s engine=%s direction=%s reason=%s",
+                        reference_number, output.engine_id, output.direction_id, str(error)[:200],
+                    )
 
         try:
             # ====================================================

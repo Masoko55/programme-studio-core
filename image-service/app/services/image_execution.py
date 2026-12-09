@@ -3168,23 +3168,9 @@ async def execute_image_job(
                 "and create a new reference number."
             )
 
-        state.status = (
-            "processing"
-        )
-
-        state.current_stage = (
-            "generating_backgrounds"
-        )
-
-        state.error = None
-
-        persist_image_job_state(
-            state
-        )
-
         # Completed candidates need only local artifact maintenance. Run this
-        # before any Ollama/engine preparation so cleanup-only visits remain
-        # entirely generation-free.
+        # before any state transition or Ollama/engine preparation so
+        # cleanup-only visits remain entirely local.
         for output in state.outputs:
             if output.status == "complete":
                 try:
@@ -3196,6 +3182,19 @@ async def execute_image_job(
                         "event=progressive_cleanup_failed reference=%s engine=%s direction=%s reason=%s",
                         reference_number, output.engine_id, output.direction_id, str(error)[:200],
                     )
+
+        eligible_outputs = [
+            output for output in state.outputs
+            if output.status not in {"complete", "failed"}
+        ]
+        if not eligible_outputs:
+            _finalize_generation_status(state, generated=0, stopped_for_max_outputs=False)
+            return
+
+        state.status = "processing"
+        state.current_stage = "generating_backgrounds"
+        state.error = None
+        persist_image_job_state(state)
 
         try:
             # ====================================================

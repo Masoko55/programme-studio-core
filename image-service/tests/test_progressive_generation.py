@@ -18,7 +18,7 @@ from app.services.comfyui_client import (ComfyUIClient, ComfyUIError, Submission
 from app.services.image_execution import _attempt_progressive_output
 from app.services.image_execution import execute_image_job
 from app.schemas.image_job_state import ImageJobState, ImageOutputRecord
-from app.services.job_persistence import persist_image_job_state
+from app.services.job_persistence import load_image_job_state, persist_image_job_state
 from app.services.layer_plan import build_layer_plan, validation_design
 from app.services.prompt_compiler import (_sdxl_spatial_contract, _spatial_instruction,
                                           compile_candidate_prompt, compile_layer_prompt)
@@ -198,7 +198,9 @@ class ProgressiveGenerationTests(unittest.TestCase):
         with patch.object(settings, "programme_data_path", self.root):
             persist_image_job_state(state)
         client = FakeClient(self.directory)
-        result = self.run_job(client)
+        self.run_job(client)
+        with patch.object(settings, "programme_data_path", self.root):
+            result = load_image_job_state("ABCDEF-123456")
         self.assertEqual(result.outputs[0].status, "complete")
         self.assertFalse((self.directory / "image-b.layer-1.json").exists())
         self.assertEqual(client.calls, [])

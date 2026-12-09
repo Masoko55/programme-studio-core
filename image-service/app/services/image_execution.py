@@ -2602,6 +2602,17 @@ async def _attempt_progressive_output(*, state, document: dict, output,
                    for item in plan.layers]
     directory, state_path = _progressive_paths(reference_number, output.engine_id, output.direction_id)
     directory.mkdir(parents=True, exist_ok=True)
+    final_path = directory / f"image-{output.direction_id.lower()}.png"
+    final_record_path = _layer_record_path(
+        directory, output.direction_id, final_layer_id, final_layer_id)
+    existing_final = json.loads(final_record_path.read_text(encoding="utf-8")) \
+        if final_record_path.is_file() else {}
+    if existing_final.get("status") == "complete" and final_path.is_file():
+        if hashlib.sha256(final_path.read_bytes()).hexdigest() != existing_final.get("sha256"):
+            raise CandidateInvariantError("Final progressive image SHA-256 mismatch")
+        update_output(state, output.engine_id, output.direction_id, "complete",
+                      str(final_path), existing_final["sha256"])
+        return True, 0
     if state_path.is_file():
         chain = json.loads(state_path.read_text(encoding="utf-8"))
         if (chain.get("candidate_spec_sha256") != spec.spec_sha256
@@ -2626,13 +2637,20 @@ async def _attempt_progressive_output(*, state, document: dict, output,
     final_count = chain.get("final_image_attempt_count", 0)
     replay_count = chain.get("replay_execution_count", 0)
     accepted = chain.get("last_accepted_layer_id")
-    legacy_accounting = chain.get("progressive_accounting_version") != 2
-    if (legacy_accounting and chain.get("accepted_layers")
-            and chain.get("executions")):
+    accounting_version = chain.get("progressive_accounting_version")
+    if accounting_version not in (None, 2):
+        raise CandidateInvariantError("Unsupported progressive accounting version")
+    current_accounting = accounting_version == 2
+    if current_accounting:
+        required_counters = ("generation_execution_count", "intermediate_execution_count",
+                             "final_image_attempt_count", "replay_execution_count")
+        if any(key not in chain for key in required_counters):
+            raise CandidateInvariantError("Current progressive accounting is incomplete")
+    elif chain.get("accepted_layers") and chain.get("executions"):
         raise CandidateInvariantError(
             "Legacy progressive accounting is ambiguous; manual reconciliation required"
         )
-    if (isinstance(chain.get("executions"), list)
+    if (not current_accounting and isinstance(chain.get("executions"), list)
             and type(count) is int and count == len(chain["executions"])
             and type(final_count) is int and type(replay_count) is int
             and count != intermediate_count + final_count + replay_count):
@@ -2649,7 +2667,7 @@ async def _attempt_progressive_output(*, state, document: dict, output,
         write_json(state_path, chain)
     accepted_is_legacy_empty = accepted == 0 and final_layer_id != 0
     plan_layer_ids = {item["layer_id"] for item in plan_record}
-    if (chain.get("progressive_accounting_version") == 2
+    if (current_accounting
             and any(not isinstance(item.get("is_replay"), bool)
                     or not isinstance(item.get("is_final"), bool)
                     for item in chain.get("executions", []) if isinstance(item, dict))):
@@ -2669,6 +2687,25 @@ async def _attempt_progressive_output(*, state, document: dict, output,
             or any(not isinstance(item, dict) or item.get("number") != number
                    for number, item in enumerate(chain["executions"], start=1))):
         raise CandidateInvariantError("Progressive candidate state is malformed")
+    if current_accounting:
+        final_position = len(plan.layers) - 1
+        derived = {"intermediate": 0, "final": 0, "replay": 0}
+        for entry in chain["executions"]:
+            layer_position = next(
+                (index for index, item in enumerate(plan.layers)
+                 if item.layer_id == entry["layer_id"]), None)
+            if layer_position is None or not isinstance(entry.get("is_replay"), bool):
+                raise CandidateInvariantError("Progressive execution ledger is invalid")
+            expected_final = layer_position == final_position
+            if entry.get("is_final") is not expected_final:
+                raise CandidateInvariantError("Progressive final-layer classification is invalid")
+            derived["replay" if entry["is_replay"] else "final" if expected_final else "intermediate"] += 1
+        if (intermediate_count != derived["intermediate"]
+                or final_count != derived["final"]
+                or replay_count != derived["replay"]
+                or count != len(chain["executions"])
+                or count != sum(derived.values())):
+            raise CandidateInvariantError("Progressive accounting counters disagree with ledger")
     final_path = directory / f"image-{output.direction_id.lower()}.png"
     final_record_path = _layer_record_path(
         directory, output.direction_id, final_layer_id, final_layer_id)

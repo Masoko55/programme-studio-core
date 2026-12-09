@@ -631,6 +631,7 @@ class ProgressiveGenerationTests(unittest.TestCase):
                                         "seed": chain["chain_seed"], "status": "failed",
                                         "is_replay": False, "is_final": False})
         chain["generation_execution_count"] = 5
+        chain["intermediate_execution_count"] = 5
         write_json(chain_path, chain)
         resumed = FakeClient(self.directory)
         self.assertEqual(self.run_chain(resumed), (True, 1))
@@ -681,6 +682,7 @@ class ProgressiveGenerationTests(unittest.TestCase):
         chain = json.loads(chain_path.read_text())
         self.assertEqual(chain["generation_execution_count"], 2)
         chain["generation_execution_count"] = 3
+        chain["intermediate_execution_count"] = 3
         chain["executions"].append({"number": 3, "layer_id": 3,
                                     "seed": chain["chain_seed"], "status": "reserved",
                                     "is_replay": False, "is_final": False})

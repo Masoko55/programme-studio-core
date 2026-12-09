@@ -3792,8 +3792,8 @@ class ComfyUIClient:
         }
         if layer:
             record.update(
-                generation_mode="progressive_text_to_image" if layer.layer_id == 1 else "progressive_img2img",
-                GENERATION_MODE="progressive_text_to_image" if layer.layer_id == 1 else "progressive_img2img",
+                generation_mode="progressive_text_to_image" if layer_position == 1 else "progressive_img2img",
+                GENERATION_MODE="progressive_text_to_image" if layer_position == 1 else "progressive_img2img",
                 layer_id=layer.layer_id, layer_name=layer.name,
                 layer_position=layer_position, layer_count=layer_count,
                 active_dimensions=list(layer.active_dimensions), denoise=layer.denoise,

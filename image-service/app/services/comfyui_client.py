@@ -1697,7 +1697,7 @@ def effective_workflow_summary(workflow: dict, engine_id: str) -> dict:
     loader = workflow["4"]["inputs"]
     encoders = workflow["54"]["inputs"]
     sampler = workflow["3"]["inputs"]
-    latent = workflow["53"]["inputs"]
+    latent = workflow.get("53", {}).get("inputs", {})
     sampling_node = workflow.get("55")
     summary.update(
         checkpoint=loader["ckpt_name"],
@@ -1706,12 +1706,14 @@ def effective_workflow_summary(workflow: dict, engine_id: str) -> dict:
         sampler=sampler["sampler_name"], scheduler=sampler["scheduler"],
         cfg=sampler["cfg"], steps=sampler["steps"],
         shift=sampling_node["inputs"]["shift"] if sampling_node else None,
-        width=latent["width"], height=latent["height"], seed=sampler["seed"],
+        seed=sampler["seed"],
         positive_fields={key: workflow["16"]["inputs"][key] for key in ("clip_l", "clip_g", "t5xxl")},
         negative_fields={key: workflow["40"]["inputs"][key] for key in ("clip_l", "clip_g", "t5xxl")},
         positive_route=sampler["positive"], negative_route=sampler["negative"],
         model_route=sampler["model"],
     )
+    if "width" in latent and "height" in latent:
+        summary.update(width=latent["width"], height=latent["height"])
     return summary
 
 
@@ -3026,7 +3028,7 @@ class ComfyUIClient:
                     rejected_path = image_path.with_name(
                         f"{image_path.stem}.attempt-{record['attempt_count']:02d}.rejected.png"
                     )
-                    if layer is None:
+                    if layer is None or layer.layer_id == 4:
                         write_bytes(rejected_path, candidate_path.read_bytes())
                     record.update(
                         status=(
@@ -3044,7 +3046,8 @@ class ComfyUIClient:
                         remote_image=(
                             descriptor
                         ),
-                        rejected_image_path=str(rejected_path) if layer is None else None,
+                        rejected_image_path=(str(rejected_path)
+                                             if layer is None or layer.layer_id == 4 else None),
                     )
                     record["secondary_failure_categories"] = [
                         item for item in record["all_failure_categories"]

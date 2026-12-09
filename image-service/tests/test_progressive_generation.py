@@ -1105,6 +1105,29 @@ class ProgressiveGenerationTests(unittest.TestCase):
         self.assertFalse((self.directory / "image-b.layer-1.attempt-01.rejected.png").exists())
         self.assertIsNone(record["rejected_image_path"])
 
+    def test_final_progressive_rejection_retains_inspectable_preview(self):
+        spec = build_candidate_spec(document(), self.engine, self.direction)
+        layer = build_layer_plan(spec).layers[3]
+        candidate = self.directory / "image-b.download.part"
+        Image.new("RGB", (16, 24), "blue").save(candidate, format="PNG")
+        image_path = self.directory / "image-b.png"
+        record = {"reference_number": "ABCDEF-123456", "engine_id": self.engine,
+                  "direction_id": self.direction, "attempt_count": 2}
+        error = ValueError("PALETTE_OFF: unrelated colour mass")
+        error.diagnostics = {"validation": {"decision": "rejected", "failure_category": "PALETTE_OFF"},
+                             "off_palette_ratio": .2}
+        with patch("app.services.comfyui_client.load_prompts_document", return_value=document()), \
+             patch("app.services.comfyui_client.compare_directions_metrics", return_value={"similarity": 0}), \
+             patch("app.services.comfyui_client.assess_subject_adherence", return_value=None), \
+             patch("app.services.comfyui_client.validate_background", side_effect=error):
+            with self.assertRaises(ComfyUIError):
+                ComfyUIClient()._validate_downloaded_candidate(
+                    record, True, image_path, candidate, {}, ("royal blue", "red"), layer)
+        preview = self.directory / "image-b.attempt-02.rejected.png"
+        self.assertTrue(preview.is_file())
+        self.assertEqual(record["rejected_image_path"], str(preview))
+        self.assertFalse(image_path.exists())
+
     def test_intermediate_hard_failures_never_create_accepted_source(self):
         spec = build_candidate_spec(document(), self.engine, self.direction)
         layer = build_layer_plan(spec).layers[1]

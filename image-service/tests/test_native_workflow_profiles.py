@@ -14,7 +14,9 @@ from app.services.comfyui_client import (
     ComfyUIClient,
     ComfyUIError,
     _valid_background_dimensions,
+    apply_template_img2img,
     build_workflow,
+    effective_workflow_summary,
 )
 from app.services.candidate_spec import build_candidate_spec
 from app.services.prompt_compiler import compile_candidate_prompt
@@ -456,6 +458,22 @@ class NativeWorkflowProfileTests(unittest.TestCase):
         self.assertEqual(workflow["54"]["class_type"], "TripleCLIPLoader")
         self.assertEqual(workflow["8"]["inputs"]["vae"], ["4", 2])
         self.assertNotIn("56", workflow)
+
+    def test_sd35_progressive_img2img_summary_handles_missing_latent_node(self):
+        workflow = build_workflow(
+            settings.engine_3_id,
+            "layered abstract background",
+            "text, people",
+            123,
+            "test/sd35-img2img",
+        )
+        apply_template_img2img(workflow, settings.engine_3_id, "accepted.png", .55)
+
+        self.assertNotIn("53", workflow)
+        summary = effective_workflow_summary(workflow, settings.engine_3_id)
+        self.assertNotIn("width", summary)
+        self.assertNotIn("height", summary)
+        self.assertEqual(summary["seed"], 123)
 
     def test_native_dimensions_are_accepted(self):
         self.assertIn(

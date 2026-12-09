@@ -604,7 +604,7 @@ class ProgressiveGenerationTests(unittest.TestCase):
         self.assertFalse(client.calls[4]["final_exists"])
         self.assertTrue((self.directory / "image-b.png").is_file())
 
-    def test_restart_requires_four_remaining_executions(self):
+    def test_restart_uses_separate_final_attempt_budget(self):
         with self.assertRaises(ComfyUIError):
             self.run_chain(FakeClient(self.directory, stop_layer=3))
         chain_path = self.directory / "image-b.progressive.json"
@@ -613,11 +613,12 @@ class ProgressiveGenerationTests(unittest.TestCase):
             chain["executions"].append({"number": number, "layer_id": 3,
                                         "seed": chain["chain_seed"], "status": "failed"})
         chain["generation_execution_count"] = 6
+        chain["intermediate_execution_count"] = 6
         write_json(chain_path, chain)
         resumed = FakeClient(self.directory)
-        self.assertEqual(self.run_chain(resumed), (False, 0))
-        self.assertEqual(resumed.calls, [])
-        self.assertEqual(self.chain_state()["generation_execution_count"], 6)
+        self.assertEqual(self.run_chain(resumed), (True, 1))
+        self.assertEqual([call["layer"] for call in resumed.calls], [1, 2, 3, 4])
+        self.assertEqual(self.chain_state()["generation_execution_count"], 10)
 
     def test_exactly_four_remaining_executions_complete_rebuild(self):
         with self.assertRaises(ComfyUIError):

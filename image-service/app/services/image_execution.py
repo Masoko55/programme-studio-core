@@ -2408,14 +2408,20 @@ async def _attempt_output_wave(
     )
 
 
+MAX_PROGRESSIVE_FINAL_ATTEMPTS = 9
+MAX_PROGRESSIVE_INTERMEDIATE_EXECUTIONS = 9
+MAX_PROGRESSIVE_REPLAY_EXECUTIONS = 9
+
+
 def _progressive_paths(reference_number: str, engine_id: str, direction_id: str):
     directory = settings.programme_data_path / reference_number / "backgrounds" / engine_id
     stem = f"image-{direction_id.lower()}"
     return directory, directory / f"{stem}.progressive.json"
 
 
-def _layer_record_path(directory: Path, direction_id: str, layer_id: int) -> Path:
-    suffix = f".layer-{layer_id}" if layer_id < 4 else ""
+def _layer_record_path(directory: Path, direction_id: str, layer_id: int,
+                       final_layer_id: int = 4) -> Path:
+    suffix = f".layer-{layer_id}" if layer_id != final_layer_id else ""
     return directory / f"image-{direction_id.lower()}{suffix}.json"
 
 
@@ -2523,9 +2529,14 @@ async def _reconcile_previous_session(client: ComfyUIClient, chain: dict,
         return
     last = chain["executions"][-1]
     layer_id = last.get("layer_id")
-    if type(layer_id) is not int or not 1 <= layer_id <= 4:
+    layer_ids = {item.get("layer_id") for item in chain.get("layer_plan", [])}
+    if type(layer_id) is not int or layer_id not in layer_ids:
         raise CandidateInvariantError("Progressive execution layer is malformed")
-    record_path = _layer_record_path(directory, direction_id, layer_id)
+    final_layer_id = max(
+        (item.get("layer_id", 0) for item in chain.get("layer_plan", [])),
+        default=4,
+    )
+    record_path = _layer_record_path(directory, direction_id, layer_id, final_layer_id)
     record = json.loads(record_path.read_text(encoding="utf-8")) if record_path.is_file() else {}
     current = record.get("generation_execution_number") == last["number"]
     if last.get("status") == "reserved" and not current:
@@ -2570,9 +2581,10 @@ async def _reconcile_previous_session(client: ComfyUIClient, chain: dict,
 
 async def _attempt_progressive_output(*, state, document: dict, output,
                                       reference_number: str) -> tuple[bool, int]:
-    """Paint four fixed layers in one disposable canvas session."""
+    """Build the active layer plan in one bounded, disposable canvas session."""
     spec = build_candidate_spec(document, output.engine_id, output.direction_id)
     plan = build_layer_plan(spec)
+    final_layer_id = plan.layers[-1].layer_id
     plan_record = [{"layer_id": item.layer_id, "name": item.name,
                     "active_dimensions": list(item.active_dimensions), "denoise": item.denoise}
                    for item in plan.layers]
@@ -2591,13 +2603,37 @@ async def _attempt_progressive_output(*, state, document: dict, output,
             "direction_id": output.direction_id, "candidate_spec_sha256": spec.spec_sha256,
             "last_accepted_layer_id": 0, "last_accepted_image_sha256": None,
             "chain_seed": secrets.randbits(63), "generation_execution_count": 0,
+            "intermediate_execution_count": 0, "final_image_attempt_count": 0,
+            "replay_execution_count": 0,
             "executions": [], "accepted_layers": {}, "layer_plan": plan_record,
         }
         write_json(state_path, chain)
     count = chain.get("generation_execution_count")
+    intermediate_count = chain.get("intermediate_execution_count", 0)
+    final_count = chain.get("final_image_attempt_count", 0)
+    replay_count = chain.get("replay_execution_count", 0)
     accepted = chain.get("last_accepted_layer_id")
-    if (type(count) is not int or not 0 <= count <= 9
-            or type(accepted) is not int or not 0 <= accepted <= 4
+    if (isinstance(chain.get("executions"), list)
+            and type(count) is int and count == len(chain["executions"])
+            and type(final_count) is int and type(replay_count) is int
+            and count != intermediate_count + final_count + replay_count):
+        # Older durable chains did not persist component counters. Their
+        # execution entries provide enough evidence to recover the split.
+        final_count = sum(
+            item.get("layer_id") == final_layer_id
+            for item in chain["executions"] if isinstance(item, dict)
+        )
+        intermediate_count = count - final_count - replay_count
+        chain.update(intermediate_execution_count=intermediate_count,
+                     final_image_attempt_count=final_count,
+                     replay_execution_count=replay_count)
+        write_json(state_path, chain)
+    if (type(count) is not int or count < 0
+            or type(intermediate_count) is not int or not 0 <= intermediate_count <= MAX_PROGRESSIVE_INTERMEDIATE_EXECUTIONS
+            or type(final_count) is not int or not 0 <= final_count <= MAX_PROGRESSIVE_FINAL_ATTEMPTS
+            or type(replay_count) is not int or not 0 <= replay_count <= MAX_PROGRESSIVE_REPLAY_EXECUTIONS
+            or count != (intermediate_count + final_count + replay_count)
+            or type(accepted) is not int or not 0 <= accepted <= final_layer_id
             or accepted > count or type(chain.get("chain_seed")) is not int
             or not 0 <= chain["chain_seed"] < 2**63
             or not isinstance(chain.get("executions"), list)
@@ -2607,7 +2643,8 @@ async def _attempt_progressive_output(*, state, document: dict, output,
                    for number, item in enumerate(chain["executions"], start=1))):
         raise CandidateInvariantError("Progressive candidate state is malformed")
     final_path = directory / f"image-{output.direction_id.lower()}.png"
-    final_record_path = _layer_record_path(directory, output.direction_id, 4)
+    final_record_path = _layer_record_path(
+        directory, output.direction_id, final_layer_id, final_layer_id)
     final_record = json.loads(final_record_path.read_text(encoding="utf-8")) if final_record_path.is_file() else {}
     if final_record.get("status") == "complete":
         if final_path.is_file():
@@ -2639,10 +2676,6 @@ async def _attempt_progressive_output(*, state, document: dict, output,
             )
         chain["last_accepted_image_path"] = None
         write_json(state_path, chain)
-        if 9 - chain["generation_execution_count"] < len(plan.layers):
-            update_output(state, output.engine_id, output.direction_id, "failed",
-                          error="Insufficient execution budget for a fresh four-layer canvas")
-            return False, 0
         with _working_canvas(chain, state_path, final_path) as scratch:
             working_path: Path | None = None
             working_sha: str | None = None
@@ -2653,7 +2686,8 @@ async def _attempt_progressive_output(*, state, document: dict, output,
                 source_path = working_path
                 source_sha = working_sha
                 attempts_in_session = 0
-                record_path = _layer_record_path(directory, output.direction_id, layer.layer_id)
+                record_path = _layer_record_path(
+                    directory, output.direction_id, layer.layer_id, final_layer_id)
                 while True:
                     prior_bytes = record_path.read_bytes() if record_path.is_file() else None
                     prior = json.loads(prior_bytes) if prior_bytes is not None else {}
@@ -2663,9 +2697,21 @@ async def _attempt_progressive_output(*, state, document: dict, output,
                         and reservation.get("layer_id") == layer.layer_id
                         and prior.get("generation_execution_number") != reservation.get("number")
                     )
-                    if not pending_reservation and chain["generation_execution_count"] >= 9:
+                    is_final_layer = layer.layer_id == final_layer_id
+                    is_replay = historical is not None
+                    budget_key = (
+                        "replay_execution_count" if is_replay
+                        else "final_image_attempt_count" if is_final_layer
+                        else "intermediate_execution_count"
+                    )
+                    budget_limit = {
+                        "replay_execution_count": MAX_PROGRESSIVE_REPLAY_EXECUTIONS,
+                        "final_image_attempt_count": MAX_PROGRESSIVE_FINAL_ATTEMPTS,
+                        "intermediate_execution_count": MAX_PROGRESSIVE_INTERMEDIATE_EXECUTIONS,
+                    }[budget_key]
+                    if not pending_reservation and chain[budget_key] >= budget_limit:
                         update_output(state, output.engine_id, output.direction_id, "failed",
-                                      error="Progressive generation execution budget exhausted")
+                                      error=f"Progressive {budget_key} exhausted")
                         return False, 0
                     reason = prior.get("rejection_reason") or prior.get("error") or ""
                     if pending_reservation:
@@ -2680,9 +2726,12 @@ async def _attempt_progressive_output(*, state, document: dict, output,
                             while seed in used_seeds:
                                 seed = (seed + 1) % (2**63)
                         chain["generation_execution_count"] = execution_number
+                        chain[budget_key] += 1
                         chain["executions"].append({
                             "number": execution_number, "layer_id": layer.layer_id,
-                            "seed": seed, "status": "reserved",
+                            "layer_position": plan.layers.index(layer) + 1,
+                            "layer_count": len(plan.layers), "is_final": is_final_layer,
+                            "is_replay": is_replay, "seed": seed, "status": "reserved",
                         })
                         write_json(state_path, chain)
                     history = summarize_failures(prior or None)
@@ -2725,6 +2774,7 @@ async def _attempt_progressive_output(*, state, document: dict, output,
                                 raise CandidateInvariantError("Unsubmitted reservation changed") from error
                             chain["executions"].pop()
                             chain["generation_execution_count"] -= 1
+                            chain[budget_key] -= 1
                             write_json(state_path, chain)
                             logger.warning(
                                 "event=progressive_reservation_rolled_back reference=%s engine=%s "
@@ -2761,7 +2811,7 @@ async def _attempt_progressive_output(*, state, document: dict, output,
                                 "Accepted layer replay failed without changing its historical seed"
                             ) from error
                         attempts_in_session += 1
-                        if chain["generation_execution_count"] >= 9:
+                        if chain[budget_key] >= budget_limit:
                             update_output(state, output.engine_id, output.direction_id, "failed",
                                           error=failed.get("rejection_reason") or str(error))
                             return False, 0

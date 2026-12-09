@@ -2605,18 +2605,6 @@ async def _attempt_progressive_output(*, state, document: dict, output,
     final_path = directory / f"image-{output.direction_id.lower()}.png"
     final_record_path = _layer_record_path(
         directory, output.direction_id, final_layer_id, final_layer_id)
-    existing_final = json.loads(final_record_path.read_text(encoding="utf-8")) \
-        if final_record_path.is_file() else {}
-    if existing_final.get("status") == "complete" and final_path.is_file():
-        if (existing_final.get("candidate_spec_sha256") != spec.spec_sha256
-                or existing_final.get("engine_id") not in (None, output.engine_id)
-                or existing_final.get("direction_id") not in (None, output.direction_id)):
-            raise CandidateInvariantError("Completed progressive output identity mismatch")
-        if hashlib.sha256(final_path.read_bytes()).hexdigest() != existing_final.get("sha256"):
-            raise CandidateInvariantError("Final progressive image SHA-256 mismatch")
-        update_output(state, output.engine_id, output.direction_id, "complete",
-                      str(final_path), existing_final["sha256"])
-        return True, 0
     if state_path.is_file():
         chain = json.loads(state_path.read_text(encoding="utf-8"))
         if (chain.get("candidate_spec_sha256") != spec.spec_sha256
@@ -2624,6 +2612,23 @@ async def _attempt_progressive_output(*, state, document: dict, output,
                 or chain.get("direction_id") != output.direction_id
                 or chain.get("layer_plan") != plan_record):
             raise CandidateInvariantError("Progressive candidate identity changed")
+        existing_final = json.loads(final_record_path.read_text(encoding="utf-8")) \
+            if final_record_path.is_file() else {}
+        if existing_final.get("status") == "complete" and final_path.is_file():
+            if (existing_final.get("candidate_spec_sha256") != spec.spec_sha256
+                    or existing_final.get("engine_id") not in (None, output.engine_id)
+                    or existing_final.get("direction_id") not in (None, output.direction_id)):
+                raise CandidateInvariantError("Completed progressive output identity mismatch")
+            if hashlib.sha256(final_path.read_bytes()).hexdigest() != existing_final.get("sha256"):
+                raise CandidateInvariantError("Final progressive image SHA-256 mismatch")
+            update_output(state, output.engine_id, output.direction_id, "complete",
+                          str(final_path), existing_final["sha256"])
+            try:
+                _cleanup_completed_layer_json(directory, output.direction_id, plan, final_layer_id)
+            except OSError as error:
+                logger.warning("event=progressive_cleanup_failed reference=%s engine=%s direction=%s reason=%s",
+                               reference_number, output.engine_id, output.direction_id, str(error)[:200])
+            return True, 0
     else:
         chain = {
             "reference_number": reference_number, "engine_id": output.engine_id,
@@ -2668,7 +2673,6 @@ async def _attempt_progressive_output(*, state, document: dict, output,
         chain.update(intermediate_execution_count=intermediate_count,
                      final_image_attempt_count=final_count,
                      replay_execution_count=replay_count)
-        write_json(state_path, chain)
     accepted_is_legacy_empty = not current_accounting and accepted == 0
     plan_layer_ids = {item["layer_id"] for item in plan_record}
     if (current_accounting

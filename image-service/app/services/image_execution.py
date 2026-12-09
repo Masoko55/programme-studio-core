@@ -2708,6 +2708,7 @@ async def _attempt_progressive_output(*, state, document: dict, output,
                             replay_expected_sha256=historical["sha256"] if historical else None,
                             replay_workflow_sha256=historical["workflow_sha256"] if historical else None,
                             replay_validation=historical["final_validation"] if historical else None,
+                            final_layer=layer == plan.layers[-1],
                         )
                     except (ComfyUIError, OSError, ValueError) as error:
                         failed = json.loads(record_path.read_text(encoding="utf-8")) if record_path.is_file() else {}
